@@ -112,9 +112,53 @@ def append_block(payload, block, lines):
     payload['text']+='\n\n'+'\n\n'.join(lines)
 
 
+def render_monthly_email(api, payload):
+    row = payload['row']
+    members = payload['members']
+    label = api.month_label(row['month'], row['year'])
+    recipient_label = row['name'] if len(members) == 1 else f'{len(members)} EMPRESAS'
+    subject_title = 'MENSALIDADE' if len(members) == 1 else 'MENSALIDADES'
+    total = api.money(payload['amount'])
+    signature = api.smtp_config()['email_signature']
+    signature_html = html.escape(signature).replace('\n', '<br>')
+    service = 'Encaminhamos a cobrança dos serviços mensais de Saúde e Segurança do Trabalho'
+    attachment_note = 'Os documentos para pagamento seguem em anexo.'
+    rows, lines = [], []
+    for member in members:
+        name = f"{member['name']} — {api.format_document(member['cnpj'])}"
+        value = api.money(member['amount'])
+        rows.append(f'<tr><td style="padding:8px">{html.escape(name)}</td>'
+                    f'<td style="padding:8px;text-align:right">{html.escape(value)}</td></tr>')
+        lines.append(f'{name} | Mensalidade: {value}')
+
+    payload['subject'] = f'{subject_title} - {label} - {recipient_label}'
+    payload['html'] = (
+        '<div style="font-family:Arial,sans-serif;color:#243447;line-height:1.5">'
+        f'<p>Prezados,</p><p>{service}, referente à competência <strong>{html.escape(label)}</strong>.</p>'
+        '<table style="width:100%;border-collapse:collapse"><thead><tr style="background:#e7eff5">'
+        '<th style="padding:8px;text-align:left">Empresa / CNPJ</th>'
+        '<th style="padding:8px;text-align:right">Mensalidade</th></tr></thead><tbody>'
+        + ''.join(rows) + '</tbody></table>'
+        f'<p><strong>Total a pagar: {html.escape(total)}</strong></p>'
+        f'<p>{attachment_note}</p><p>Atenciosamente,<br>{signature_html}</p></div>'
+    )
+    payload['text'] = (
+        f'Prezados,\n\n{service}, referente à competência {label}.\n\n'
+        + '\n'.join(lines)
+        + f'\n\nTotal a pagar: {total}\n\n{attachment_note}\n\nAtenciosamente,\n{signature}'
+    )
+    return payload
+
+
 def enrich(api, conn, competency_id, payload):
     if not payload:return payload
-    ids=payload.get('company_ids') or [payload['row']['company_id']]
+    if payload.get('combined'):
+        ids = [member['company_id'] for member in payload['members']
+               if 'COMPLEMENTARY' in payload['financial_components'][str(member['company_id'])]]
+        if not ids:
+            return render_monthly_email(api, payload)
+    else:
+        ids = payload.get('company_ids') or [payload['row']['company_id']]
     report=manifest(api,conn,competency_id,ids)
     if report:
         filename=f"COMPLEMENTARES_{report['year']}_{report['month']:02d}.xlsx"
@@ -127,12 +171,16 @@ def enrich(api, conn, competency_id, payload):
     rows=[];lines=[]
     for member in members:
         cid=member['company_id']
-        cc=conn.execute('SELECT * FROM competency_companies WHERE competency_id=? AND company_id=?',(competency_id,cid)).fetchone()
+        cc = conn.execute('''SELECT cc.*, c.bill_complementaries FROM competency_companies cc
+            JOIN companies c ON c.id=cc.company_id WHERE cc.competency_id=? AND cc.company_id=?''',
+            (competency_id, cid)).fetchone()
         parts=payload['financial_components'][str(cid)]
         values=[]
         for billing,prefix in (('FIXED','fixed'),('COMPLEMENTARY','complementary')):
             if billing in parts:
                 value=api.money(parts[billing])
+            elif billing == 'COMPLEMENTARY' and not cc['bill_complementaries']:
+                value='—'
             elif cc[prefix+'_paid']:
                 value=api.money(cc[prefix+'_amount'])+' · PAGO'
             elif cc[prefix+'_sent_at']:
@@ -143,7 +191,8 @@ def enrich(api, conn, competency_id, payload):
         name=member['name']+' — '+api.format_document(member['cnpj'])
         cells=[name,*values,api.money(member['amount'])]
         rows.append('<tr>'+''.join('<td style="padding:8px;text-align:left">'+html.escape(v)+'</td>' for v in cells)+'</tr>')
-        lines.append(name+' | Mensalidade comum: '+values[0]+' | Complementares: '+values[1]+' | Total neste envio: '+cells[3])
+        complementary_line = ' | Complementares: '+values[1] if cc['bill_complementaries'] else ''
+        lines.append(name+' | Mensalidade comum: '+values[0]+complementary_line+' | Total neste envio: '+cells[3])
     label=api.month_label(payload['row']['month'],payload['row']['year'])
     explanation='Mensalidade: serviços mensais contratados. Complementares: exames adicionais realizados'
     if report:

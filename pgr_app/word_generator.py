@@ -1022,7 +1022,6 @@ def _sanitize_sector(sector: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "setor": str(sector.get("setor", "")).strip(),
         "cargos": clean_cargos,
-        "ambiente_pgr": sector.get("ambiente_pgr") or {},
     }
 
 
@@ -1039,9 +1038,7 @@ def _is_grouped_payload(items: list[Mapping[str, Any]]) -> bool:
 def _sanitize_sector_risk_groups(groups: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
     clean_groups: list[dict[str, Any]] = []
     for group in groups:
-        original_sector = group.get("sector") or {}
-        sector = _sanitize_sector(original_sector)
-        sector["psicossocial_ausencia_confirmada"] = original_sector.get("psicossocial_ausencia_confirmada") in (True, "1")
+        sector = _sanitize_sector(group.get("sector") or {})
         risks = [risk for risk in group.get("risks", []) if risk]
         if sector.get("setor") and risks:
             clean_groups.append({"sector": sector, "risks": risks})
@@ -1305,20 +1302,19 @@ def _fill_descritivo_setor_table(table_xml, sector: Mapping[str, Any]) -> None:
     if len(rows) < 1:
         raise ValueError("O modelo Descritivo Setor precisa manter a tabela original.")
     _set_cell_text(_value_cell(rows, 0, 1), str(sector.get("setor", "")).strip())
-    ambiente = sector.get("ambiente_pgr") or {}
-    placeholders = {
-        "{{PAREDES}}": "paredes",
-        "{{PISOS}}": "pisos",
-        "{{COBERTURA}}": "cobertura",
-        "{{ILUMINACAO}}": "iluminacao",
-        "{{VENTILACAO}}": "ventilacao",
-        "{{OUTROS_AMBIENTE}}": "outros_ambiente",
+    valores_padrao = {
+        "{{PAREDES}}": "Alvenaria",
+        "{{PISOS}}": "Cerâmica",
+        "{{COBERTURA}}": "Laje",
+        "{{ILUMINACAO}}": "Natural/artificial",
+        "{{VENTILACAO}}": "Natural/artificial",
+        "{{OUTROS_AMBIENTE}}": "-",
     }
     for row in rows[1:]:
-        field = placeholders.get(_xml_text(_last_cell(row)).strip())
-        if field:
-            value = str(ambiente.get(field) or "").strip()
-            _set_cell_text(_last_cell(row), value or "Não informado.")
+        cell = _last_cell(row)
+        value = valores_padrao.get(_xml_text(cell).strip())
+        if value is not None:
+            _set_cell_text(cell, value)
 
 
 def generate_descritivo_setor_docx(sectors: Iterable[Mapping[str, Any]], output_path: str | Path) -> Path:
@@ -3392,6 +3388,14 @@ _PGR_CONTROLS_LABEL = "CONTROLES EXISTENTES NO GES E SUA EFICÁCIA"
 _PGR_PSYCHOSOCIAL_ABSENCE = "NENHUM FATOR DE RISCO PSICOSSOCIAL FOI IDENTIFICADO PARA O GES"
 
 
+def _append_pgr_psychosocial_absence(table_xml, template_row) -> None:
+    if template_row is not None:
+        row = deepcopy(template_row)
+        _set_cell_text(_row_cell(row, 0), _PGR_PSYCHOSOCIAL_ABSENCE)
+        _set_row_cant_split(row)
+        table_xml.append(row)
+
+
 def _fill_pgr_sector_table(table_xml, sector: Mapping[str, Any], risks: list[Mapping[str, Any]]) -> None:
     rows = table_xml.findall(qn("w:tr"))
     if len(rows) < 8:
@@ -3427,14 +3431,8 @@ def _fill_pgr_sector_table(table_xml, sector: Mapping[str, Any], risks: list[Map
             table_xml.insert(insertion_index, block_row)
             insertion_index += 1
 
-    has_psychosocial = any("PSICOSSOCIA" in _risk_type_norm_key(risk.get("tipo_risco")) for risk in risks)
-    confirmed_absence = sector.get("psicossocial_ausencia_confirmada") in (True, "1")
-    if confirmed_absence and not has_psychosocial:
-        if absence_row is None and controls_row is not None:
-            absence_row = deepcopy(controls_row)
-            _set_cell_text(_row_cell(absence_row, 0), _PGR_PSYCHOSOCIAL_ABSENCE)
-        if absence_row is not None:
-            table_xml.append(absence_row)
+    if not _has_psychosocial_risk(risks):
+        _append_pgr_psychosocial_absence(table_xml, absence_row if absence_row is not None else controls_row)
 
 
 def generate_complete_pgr_docx(
@@ -3581,7 +3579,7 @@ def _pcmso_fill_exam_table(table_xml, exams: list[Mapping[str, Any]]) -> None:
         insert_index += 1
 
 
-def _has_pcmso_psychosocial_risk(risks: Iterable[Mapping[str, Any]]) -> bool:
+def _has_psychosocial_risk(risks: Iterable[Mapping[str, Any]]) -> bool:
     return any("PSICOSSOCIA" in _risk_type_norm_key(risk.get("tipo_risco")) for risk in risks)
 
 
@@ -3618,7 +3616,7 @@ def _fill_pcmso_riscos_sector_table(table_xml, sector: Mapping[str, Any], risks:
             table_xml.insert(insert_index, block_row)
             insert_index += 1
 
-    if not _has_pcmso_psychosocial_risk(risks):
+    if not _has_psychosocial_risk(risks):
         for phrase in phrase_rows:
             _set_row_cant_split(phrase)
             table_xml.insert(insert_index, phrase)
@@ -3648,7 +3646,7 @@ def _build_pcmso_riscos_elements(template_table_xml, groups: list[Mapping[str, A
         table = deepcopy(template_table_xml)
         _fill_pcmso_riscos_sector_table(table, group["sector"], group["risks"], group.get("exams", []))
         elements.append(table)
-        if phrase_table_xml is not None and not _has_pcmso_psychosocial_risk(group["risks"]):
+        if phrase_table_xml is not None and not _has_psychosocial_risk(group["risks"]):
             elements.append(deepcopy(phrase_table_xml))
         if exams_table_xml is not None:
             exam_table = deepcopy(exams_table_xml)

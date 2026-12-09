@@ -43,10 +43,11 @@ try:
         POSSIBILIDADE_COLORS,
         SEVERIDADE_COLORS,
         TIPO_RISCO_COLORS,
+        _append_pgr_psychosocial_absence,
         _fill_pcmso_exam_row,
         _fill_pcmso_risk_rows,
         _fill_pgr_risk_rows,
-        _has_pcmso_psychosocial_risk,
+        _has_psychosocial_risk,
         _set_labeled_row_value,
         generate_action_plan_docx,
         generate_complete_pgr_docx,
@@ -68,10 +69,11 @@ except ImportError:  # permite executar este arquivo diretamente em desenvolvime
         POSSIBILIDADE_COLORS,
         SEVERIDADE_COLORS,
         TIPO_RISCO_COLORS,
+        _append_pgr_psychosocial_absence,
         _fill_pcmso_exam_row,
         _fill_pcmso_risk_rows,
         _fill_pgr_risk_rows,
-        _has_pcmso_psychosocial_risk,
+        _has_psychosocial_risk,
         _set_labeled_row_value,
         generate_action_plan_docx,
         generate_complete_pgr_docx,
@@ -97,14 +99,6 @@ LINK_PGR_AET_TEMPLATE = BASE_DIR / "modelos" / "link_pgr_para_aet.docx"
 LINK_AET_PSICOSSOCIAL_TEMPLATE = BASE_DIR / "modelos" / "link_aet_para_psicossocial.docx"
 OUTPUT_DIR = BASE_DIR / "outputs"
 INSTANCE_DIR = BASE_DIR / "instance"
-PGR_WORKPLACE_FIELDS = {
-    "paredes": "Paredes",
-    "pisos": "Piso",
-    "cobertura": "Cobertura ou forro",
-    "iluminacao": "Iluminação",
-    "ventilacao": "Ventilação",
-    "outros_ambiente": "Outras características",
-}
 
 
 def _database_uri() -> str:
@@ -434,6 +428,9 @@ class ReportProfile(db.Model):
 
     def to_dict(self) -> dict[str, Any]:
         company = db.session.get(Company, self.company_id) if self.company_id else None
+        state = self.state.copy() if isinstance(self.state, dict) else {}
+        state.pop("pgr_workplace_by_sector", None)
+        state.pop("pgr_psychosocial_absence_sector_ids", None)
         return {
             "id": self.id,
             "company_id": self.company_id,
@@ -442,7 +439,7 @@ class ReportProfile(db.Model):
             "data_criacao_laudo": self.data_criacao_laudo or "",
             "ajuste_psicossocial": self.ajuste_psicossocial or "",
             "data_da_revisao": self.data_da_revisao or "",
-            "state": self.state or {},
+            "state": state,
             "created_at": self.created_at.strftime("%Y-%m-%d %H:%M:%S") if self.created_at else "",
             "updated_at": self.updated_at.strftime("%Y-%m-%d %H:%M:%S") if self.updated_at else "",
         }
@@ -2509,10 +2506,6 @@ def _pgr_context_from_form() -> dict[str, str]:
     return {name: _field(name) for name in PGR_CONTEXT_FIELDS}
 
 
-def _pgr_workplace_from_form(sector_id: str) -> dict[str, str]:
-    return {name: _field(f"pgr_ambiente_{name}_{sector_id}") for name in PGR_WORKPLACE_FIELDS}
-
-
 def _company_payload_from_form() -> dict[str, str]:
     company_id = _field("company_id")
     if company_id:
@@ -2596,8 +2589,6 @@ def _selected_sector_risk_groups() -> tuple[list[dict[str, Any]], list[str]]:
         if not selected_risks:
             errors.append(f"Selecione pelo menos um risco para o setor: {sector.get('setor', '')}.")
         else:
-            sector["ambiente_pgr"] = _pgr_workplace_from_form(sector_id)
-            sector["psicossocial_ausencia_confirmada"] = request.form.get(f"pgr_ausencia_psicossocial_{sector_id}") == "1"
             groups.append({"sector": sector, "risks": selected_risks, "exams": selected_exams})
 
     return groups, errors
@@ -3075,11 +3066,6 @@ def _gerar_form_state_from_request() -> dict[str, Any]:
         "selected_exam_ids_by_sector": exams_by_sector,
         "pcmso_data_pgr": _field("pcmso_data_pgr"),
         "pgr_context": _pgr_context_from_form(),
-        "pgr_workplace_by_sector": {sector_id: _pgr_workplace_from_form(sector_id) for sector_id in sector_ids},
-        "pgr_psychosocial_absence_sector_ids": [
-            sector_id for sector_id in sector_ids
-            if request.form.get(f"pgr_ausencia_psicossocial_{sector_id}") == "1"
-        ],
         "aet": _aet_form_data_from_request(),
     }
 
@@ -3986,7 +3972,6 @@ def _gerar_context(form_state: dict[str, Any] | None = None) -> dict[str, Any]:
         "today": today,
         "next_year": next_year,
         "pgr_context_fields": PGR_CONTEXT_FIELDS,
-        "pgr_workplace_fields": PGR_WORKPLACE_FIELDS,
         "form_state": form_state or {},
     }
 
@@ -4704,14 +4689,18 @@ def _complementar_append_pgr_inventory(doc: Document, groups: list[dict[str, Any
         absence_rows = [row for row in rows[footer_index:] if _complementar_pgr_row_label(row).startswith(absence_label)]
         for row in absence_rows:
             table_xml.remove(row)
-        if absence_rows and not is_new_sector:
-            has_psychosocial = any("PSICOSSOCIA" in _complementar_norm(risk.get("tipo_risco")) for risk in risks)
-            has_psychosocial |= any(
+        has_psychosocial = _has_psychosocial_risk(risks)
+        if not is_new_sector and not has_psychosocial:
+            has_psychosocial = any(
                 "PSICOSSOCIA" in _complementar_norm(_complementar_xml_text(rows[start].findall(qn("w:tc"))[-1]))
                 for start in risk_starts
             )
-            if not has_psychosocial:
-                table_xml.append(absence_rows[0])
+        if not has_psychosocial:
+            footer_template = absence_rows[0] if absence_rows else next(
+                (row for row in rows[footer_index:] if _complementar_pgr_row_label(row).startswith("CONTROLES EXISTENTES")),
+                None,
+            )
+            _append_pgr_psychosocial_absence(table_xml, footer_template)
     return appended
 
 
@@ -4847,7 +4836,7 @@ def _complementar_append_pcmso_joined_inventory(doc: Document, tables: list[Any]
                 exams_heading.addprevious(row)
             appended += 1
 
-        has_psychosocial = _has_pcmso_psychosocial_risk(risks)
+        has_psychosocial = _has_psychosocial_risk(risks)
         if not is_new_sector and not has_psychosocial:
             has_psychosocial = any(
                 "PSICOSSOCIA" in _complementar_norm(_complementar_xml_text(rows[i].findall(qn("w:tc"))[-1]))
@@ -5584,7 +5573,6 @@ def _selected_sector_ltcat_groups() -> tuple[list[dict[str, Any]], list[str]]:
         sector = sectors.get(sector_id)
         if not sector:
             continue
-        sector["ambiente_pgr"] = _pgr_workplace_from_form(sector_id)
         # A LTCAT volta a ser automática: todos os riscos ambientais
         # selecionados no bloco "Riscos por setor" entram no laudo.
         # Tipos não ambientais são ignorados, e setor sem risco ambiental

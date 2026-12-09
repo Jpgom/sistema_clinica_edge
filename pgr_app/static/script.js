@@ -711,17 +711,8 @@ function clearGenerationSelections() {
 
 function loadPgrContext(state) {
   const context = state.pgr_context || {};
-  const workplaces = state.pgr_workplace_by_sector || {};
-  const confirmed = new Set(state.pgr_psychosocial_absence_sector_ids || []);
   document.querySelectorAll('[data-pgr-context]').forEach((field) => {
     field.value = context[field.dataset.pgrContext] || '';
-  });
-  document.querySelectorAll('[data-pgr-workplace]').forEach((field) => {
-    const sectorId = field.closest('[data-sector]').dataset.sector;
-    field.value = workplaces[sectorId]?.[field.dataset.pgrWorkplace] || '';
-  });
-  document.querySelectorAll('[data-pgr-psychosocial-absence]').forEach((field) => {
-    field.checked = confirmed.has(field.closest('[data-sector]').dataset.sector);
   });
 }
 

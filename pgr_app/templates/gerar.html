@@ -204,20 +204,6 @@
                 <strong>{{ sector.setor }}</strong>
                 <small>{{ sector.grupo_nome }} · {{ sector.cargos|length }} cargo(s) · <span class="sector-risk-count" data-risk-count>0 riscos selecionados</span></small>
               </summary>
-              <details>
-                <summary>Ambiente do GES e avaliação psicossocial</summary>
-                <div class="inline-grid">
-                  {% set workplace = fs.get('pgr_workplace_by_sector', {}).get(sector.id, {}) %}
-                  {% for field, label in pgr_workplace_fields.items() %}
-                    <label><span>{{ label }}</span><input name="pgr_ambiente_{{ field }}_{{ sector.id }}" data-pgr-workplace="{{ field }}" value="{{ workplace.get(field, '') }}"></label>
-                  {% endfor %}
-                </div>
-                <label class="check-card">
-                  <input type="checkbox" name="pgr_ausencia_psicossocial_{{ sector.id }}" value="1" data-pgr-psychosocial-absence {% if sector.id in fs.get('pgr_psychosocial_absence_sector_ids', []) %}checked{% endif %}>
-                  <span>A avaliação deste GES foi concluída sem identificar fatores de risco psicossociais.</span>
-                </label>
-                <p class="muted small-note">Se houver risco psicossocial selecionado neste GES, o inventário registra o risco e omite a frase de ausência.</p>
-              </details>
               <div class="picker-topbar">
                 <span class="muted small-note">Selecionados ficam sempre no topo da lista.</span>
                 <span class="pill soft-pill" data-risk-count-badge>0 selecionados</span>

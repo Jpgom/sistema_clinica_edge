@@ -14,6 +14,11 @@ from docx.oxml.ns import qn
 from docx.shared import RGBColor, Pt
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 
+if __package__:
+    from .pgr_sections import pgr_section_replacements
+else:
+    from pgr_sections import pgr_section_replacements
+
 
 BASE_DIR = Path(__file__).resolve().parent
 TEMPLATE_PLANO_PATH = BASE_DIR / "modelos" / "modelo_plano_acao.docx"
@@ -22,9 +27,10 @@ TEMPLATE_PCMSO_PATH = BASE_DIR / "modelos" / "modelo_pcmso.docx"
 TEMPLATE_RELACAO_PATH = BASE_DIR / "modelos" / "modelo_relacao_funcao_atividade.docx"
 TEMPLATE_DESCRITIVO_SETOR_PATH = BASE_DIR / "modelos" / "modelo_descritivo_setor.docx"
 TEMPLATE_PGR_COMPLETO_PATH = BASE_DIR / "modelos" / "modelo_pgr_completo.docx"
-TEMPLATE_PCMSO_COMPLETO_PATH = BASE_DIR / "modelos" / "modelo_pcmso_completo.docx"
+TEMPLATE_PGR_2026_PATH = BASE_DIR / "modelos" / "modelo_pgr_2026.docx"
+TEMPLATE_PCMSO_COMPLETO_PATH = BASE_DIR / "modelos" / "modelo_pcmso_2026.docx"
 TEMPLATE_RISCOS_PCMSO_PATH = BASE_DIR / "modelos" / "modelo_riscos_pcmso.docx"
-TEMPLATE_LTCAT_COMPLETO_PATH = BASE_DIR / "modelos" / "modelo_ltcat_completo.docx"
+TEMPLATE_LTCAT_COMPLETO_PATH = BASE_DIR / "modelos" / "modelo_ltcat_2026.docx"
 TEMPLATE_AET_BASE_PATH = BASE_DIR / "modelos" / "modelo_aet_base.docx"
 DEFAULT_DOCX_FONT = "Arial Narrow"
 
@@ -1013,7 +1019,11 @@ def _sanitize_sector(sector: Mapping[str, Any]) -> dict[str, Any]:
                 "descricao": str(cargo.get("descricao", "")).strip(),
             }
         )
-    return {"setor": str(sector.get("setor", "")).strip(), "cargos": clean_cargos}
+    return {
+        "setor": str(sector.get("setor", "")).strip(),
+        "cargos": clean_cargos,
+        "ambiente_pgr": sector.get("ambiente_pgr") or {},
+    }
 
 
 def _sector_cargos_text(sector: Mapping[str, Any]) -> str:
@@ -1029,7 +1039,9 @@ def _is_grouped_payload(items: list[Mapping[str, Any]]) -> bool:
 def _sanitize_sector_risk_groups(groups: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
     clean_groups: list[dict[str, Any]] = []
     for group in groups:
-        sector = _sanitize_sector(group.get("sector") or {})
+        original_sector = group.get("sector") or {}
+        sector = _sanitize_sector(original_sector)
+        sector["psicossocial_ausencia_confirmada"] = original_sector.get("psicossocial_ausencia_confirmada") in (True, "1")
         risks = [risk for risk in group.get("risks", []) if risk]
         if sector.get("setor") and risks:
             clean_groups.append({"sector": sector, "risks": risks})
@@ -1293,6 +1305,20 @@ def _fill_descritivo_setor_table(table_xml, sector: Mapping[str, Any]) -> None:
     if len(rows) < 1:
         raise ValueError("O modelo Descritivo Setor precisa manter a tabela original.")
     _set_cell_text(_value_cell(rows, 0, 1), str(sector.get("setor", "")).strip())
+    ambiente = sector.get("ambiente_pgr") or {}
+    placeholders = {
+        "{{PAREDES}}": "paredes",
+        "{{PISOS}}": "pisos",
+        "{{COBERTURA}}": "cobertura",
+        "{{ILUMINACAO}}": "iluminacao",
+        "{{VENTILACAO}}": "ventilacao",
+        "{{OUTROS_AMBIENTE}}": "outros_ambiente",
+    }
+    for row in rows[1:]:
+        field = placeholders.get(_xml_text(_last_cell(row)).strip())
+        if field:
+            value = str(ambiente.get(field) or "").strip()
+            _set_cell_text(_last_cell(row), value or "Não informado.")
 
 
 def generate_descritivo_setor_docx(sectors: Iterable[Mapping[str, Any]], output_path: str | Path) -> Path:
@@ -1930,6 +1956,58 @@ def _remove_element(element) -> None:
         parent.remove(element)
 
 
+def _fill_pcmso_exam_summary(doc: Document, groups: list[Mapping[str, Any]]) -> None:
+    table = _find_table_xml(doc, ["{{PCMSO_RESUMO_GES}}", "{{PCMSO_RESUMO_EXAMES}}", "{{PCMSO_RESUMO_RISCOS}}"])
+    row_template = _find_template_row(table, "{{PCMSO_RESUMO_GES}}")
+    table.remove(row_template)
+    for group in groups:
+        exams = dict.fromkeys(exam["exame"] for exam in group["exams"] if exam["exame"])
+        risks = dict.fromkeys(
+            _risk_text_value(risk, "risco", "descricao_agente", "tipo_risco")
+            for risk in group["risks"]
+        )
+        row = deepcopy(row_template)
+        for cell, value in zip(row.findall(qn("w:tc")), (
+            group["sector"]["setor"],
+            "; ".join(exams) or "Exame clínico",
+            "; ".join(filter(None, risks)) or "A verificar no inventário.",
+        )):
+            _set_cell_text(cell, value)
+        _set_row_cant_split(row)
+        table.append(row)
+
+
+def _pcmso_exam_protocols(doc: Document, groups: list[Mapping[str, Any]]) -> dict[str, str]:
+    protocols = [
+        ("{{PCMSO_GES_ACUIDADE}}", "Acuidade visual"),
+        ("{{PCMSO_GES_ESPIROMETRIA}}", "Espirometria"),
+        ("{{PCMSO_GES_AUDIOMETRIA}}", "Audiometria"),
+    ]
+    body = list(doc.element.body)
+    paragraphs_by_text = {
+        _xml_text(element).strip(): index
+        for index, element in enumerate(body)
+        if element.tag == qn("w:p")
+    }
+    boundaries = [paragraphs_by_text[marker] for marker, _ in protocols]
+    boundaries.append(paragraphs_by_text["Planejamento das condutas e definição de aptidão"])
+    replacements = {}
+    for index, (marker, name) in enumerate(protocols):
+        name_key = _risk_type_norm_key(name)
+        sectors = dict.fromkeys(
+            group["sector"]["setor"] for group in groups
+            if any(name_key in _risk_type_norm_key(exam["exame"]) for exam in group["exams"])
+        )
+        if sectors:
+            replacements[marker] = f"{name} – GES {', '.join(sectors)}"
+        else:
+            for element in body[boundaries[index]:boundaries[index + 1]]:
+                _remove_element(element)
+    if not replacements:
+        _remove_element(body[paragraphs_by_text["CRITÉRIOS ESPECÍFICOS DE EXAMES COMPLEMENTARES"]])
+    return replacements
+
+
 def _replace_pcmso_riscos_area(doc: Document, groups: list[Mapping[str, Any]]) -> None:
     risco_table = _find_table_xml(doc, ["{{CARGOS}}", "{{TIPO DE RISCO}}", "{{risco}}"])
     phrase_table = _find_table_xml(doc, ["NENHUM FATOR DE RISCO PSICOSSOCIAL"])
@@ -1977,15 +2055,27 @@ def generate_complete_pcmso_docx(
     sectors = _unique_sectors_from_groups(groups)
     _replace_xml_element_with(relation_table.getparent(), relation_table, _build_relacao_elements(relation_table, sectors, data_atual, data_final))
     _replace_pcmso_riscos_area(doc, groups)
+    _fill_pcmso_exam_summary(doc, groups)
 
-    _fill_company_identification_tables(doc, company, sectors)
+    company["funcionarios"] = company.get("funcionarios") or _total_funcionarios_from_sectors(sectors)
+    replacements = _company_replacements(company)
+    data_criacao = company.get("data_criacao_laudo") or company.get("data_avaliacao") or data_atual
+    extra = company_extra or {}
+    replacements.update({
+        "{{NOME FANTASIA}}": extra.get("nome_fantasia") or extra.get("pgr_nome_fantasia") or "Não informado.",
+        "{{PCMSO_MES_CRIACAO}}": _doc_month_year_text(data_criacao) or data_criacao,
+        "{{DATA_CRIACAO_PCMSO}}": data_criacao,
+        "{{PCMSO_DATA_PGR}}": extra.get("pcmso_data_pgr") or "Não informada.",
+        "{{PCMSO_PUBLICO_AUDITIVO}}": "Trabalhadores expostos a ruído, quando aplicável",
+    })
+    replacements.update(_pcmso_exam_protocols(doc, groups))
     _insert_psychosocial_revision_line(doc, company)
     _fill_pcmso_vaccination_schedule(doc, data_atual, data_final)
     _fill_pcmso_action_schedule_months(doc, data_atual)
-    _replace_doc_placeholders(doc, _company_replacements(company))
+    _replace_doc_placeholders(doc, replacements)
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    save_docx_with_default_font(doc, output_path)
+    doc.save(output_path)
     return output_path
 
 
@@ -1993,77 +2083,17 @@ def generate_complete_pcmso_docx(
 # LTCAT COMPLETO
 # ---------------------------------------------------------------------------
 
-TIPOS_RISCO_LTCAT = {"FÍSICO", "QUÍMICO", "BIOLÓGICO", "FISICO", "QUIMICO", "BIOLOGICO"}
 TIPOS_RISCO_LTCAT_KEYS = {"FISICO", "QUIMICO", "BIOLOGICO"}
-DEFAULT_LTCAT_ENQUADRAMENTO = (
-    "Considerando a atividade que pode causar é recomendado adotar medidas preventivas "
-    "até que as avaliações quantitativas sejam realizadas."
-)
-DEFAULT_LTCAT_PARECER = (
-    "Considerando a atividade que pode causar é recomendado adotar medidas preventivas "
-    "até que as avaliações quantitativas sejam realizadas."
-)
-
-
-def _ltcat_text(value: Any) -> str:
-    return "" if value is None else str(value)
-
-
-def _ltcat_normalize_text(value: Any) -> str:
-    normalized = unicodedata.normalize("NFKD", _ltcat_text(value))
-    without_accents = "".join(ch for ch in normalized if not unicodedata.combining(ch))
-    return re.sub(r"\s+", " ", without_accents).strip().upper()
-
-
-def _ltcat_risk_type_key(value: Any) -> str:
-    return re.sub(r"[^A-Z0-9]+", " ", _ltcat_normalize_text(value)).strip()
 
 
 def _is_ltcat_environmental_type(value: Any) -> bool:
-    return _ltcat_risk_type_key(value) in TIPOS_RISCO_LTCAT_KEYS
-
-
-def _ltcat_all_table_text(table) -> str:
-    return "\n".join(cell.text for row in table.rows for cell in row.cells)
-
-
-def _ltcat_is_absence_template_table(table) -> bool:
-    raw = _ltcat_all_table_text(table)
-    norm = _ltcat_normalize_text(raw)
-    has_sector_cargos = "{{SETOR}}" in raw and "{{CARGOS}}" in raw
-    has_absence_message = any(phrase in norm for phrase in (
-        "AUSENCIA DE RISCOS",
-        "NAO FOI CONSTATADA EXPOSICAO",
-        "NAO HA ELEMENTOS TECNICOS",
-        "NAO CARACTERIZAM EXPOSICAO OCUPACIONAL",
-    ))
-    return has_sector_cargos and has_absence_message
-
-
-def _ltcat_is_risk_template_table(table) -> bool:
-    raw = _ltcat_all_table_text(table)
-    return "{{SETOR}}" in raw and "{{CARGOS}}" in raw and (
-        "{{TIPO DE RISCO}}" in raw or ("{{risco}}" in raw and "{{meiodepropagacao}}" in raw)
-    )
-
-
-def _ltcat_table_has_text(table, text: str) -> bool:
-    return text in "\n".join(cell.text for row in table.rows for cell in row.cells)
-
-
-def _ltcat_replace_in_table(table, replacements: Mapping[str, str]) -> None:
-    clean = {key: "" if value is None else str(value) for key, value in replacements.items()}
-    for row in table.rows:
-        for cell in row.cells:
-            for paragraph in cell.paragraphs:
-                _replace_text_in_paragraph(paragraph, clean)
+    return _risk_type_norm_key(value) in TIPOS_RISCO_LTCAT_KEYS
 
 
 def _ltcat_set_cell_text(cell, text_value: Any) -> None:
     text_value = "" if text_value is None else str(text_value)
     if not cell.paragraphs:
-        paragraph = cell.add_paragraph()
-        paragraph.add_run(text_value)
+        cell.add_paragraph(text_value)
         return
     paragraph = cell.paragraphs[0]
     if paragraph.runs:
@@ -2077,359 +2107,98 @@ def _ltcat_set_cell_text(cell, text_value: Any) -> None:
             run.text = ""
 
 
-def _ltcat_shade_cell(cell, fill: str | None) -> None:
-    if not fill:
-        return
-    tc_pr = cell._tc.get_or_add_tcPr()
-    shd = tc_pr.find(qn("w:shd"))
-    if shd is None:
-        shd = OxmlElement("w:shd")
-        tc_pr.append(shd)
-    shd.set(qn("w:fill"), fill)
+def _sanitize_ltcat_groups(groups: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    clean_groups = []
+    for group in groups:
+        sector = _sanitize_sector(group.get("sector") or {})
+        if sector.get("setor"):
+            risks = [
+                risk for risk in (group.get("risks") or [])
+                if risk and _is_ltcat_environmental_type(risk.get("tipo_risco"))
+            ]
+            clean_groups.append({"sector": sector, "risks": risks})
+    return clean_groups
 
 
-def _ltcat_set_cell_font_color(cell, rgb: str = "000000") -> None:
-    for paragraph in cell.paragraphs:
-        for run in paragraph.runs:
-            run.font.color.rgb = RGBColor.from_string(rgb)
-
-
-def _ltcat_insert_tbl_before(anchor_table, tbl_element) -> None:
-    anchor_table._tbl.addprevious(tbl_element)
-
-
-def _ltcat_remove_table(table) -> None:
-    table._tbl.getparent().remove(table._tbl)
-
-
-def _ltcat_insert_blank_before(anchor_table) -> None:
-    p = OxmlElement("w:p")
-    p_pr = OxmlElement("w:pPr")
-    spacing = OxmlElement("w:spacing")
-    spacing.set(qn("w:before"), "0")
-    spacing.set(qn("w:after"), "0")
-    p_pr.append(spacing)
-    p.append(p_pr)
-    anchor_table._tbl.addprevious(p)
-
-
-def _ltcat_insert_page_break_before(anchor_table) -> None:
-    p = OxmlElement("w:p")
-    p_pr = OxmlElement("w:pPr")
-    spacing = OxmlElement("w:spacing")
-    spacing.set(qn("w:before"), "0")
-    spacing.set(qn("w:after"), "0")
-    p_pr.append(spacing)
-    p.append(p_pr)
-    r = OxmlElement("w:r")
-    br = OxmlElement("w:br")
-    br.set(qn("w:type"), "page")
-    r.append(br)
-    p.append(r)
-    anchor_table._tbl.addprevious(p)
-
-
-def _ltcat_remove_inventory_heading_paragraphs(doc: Document) -> None:
-    """Remove títulos soltos de INVENTÁRIO DE RISCOS do modelo LTCAT.
-
-    O título precisa ficar apenas imediatamente antes dos blocos de riscos
-    gerados. Como o modelo pode ter esse texto em uma posição fixa antiga,
-    removemos as ocorrências exatas e reinserimos no ponto correto.
-    """
-    for paragraph in list(doc.paragraphs):
-        if paragraph.text.strip().upper() == "INVENTÁRIO DE RISCOS":
-            paragraph._p.getparent().remove(paragraph._p)
-
-
-def _ltcat_insert_inventory_heading_before(anchor_table) -> None:
-    p = OxmlElement("w:p")
-    p_pr = OxmlElement("w:pPr")
-
-    keep_next = OxmlElement("w:keepNext")
-    p_pr.append(keep_next)
-
-    spacing = OxmlElement("w:spacing")
-    spacing.set(qn("w:before"), "0")
-    spacing.set(qn("w:after"), "120")
-    p_pr.append(spacing)
-
-    jc = OxmlElement("w:jc")
-    jc.set(qn("w:val"), "center")
-    p_pr.append(jc)
-
-    p.append(p_pr)
-
-    r = OxmlElement("w:r")
-    r_pr = OxmlElement("w:rPr")
-    r_fonts = OxmlElement("w:rFonts")
-    r_fonts.set(qn("w:ascii"), "Arial Narrow")
-    r_fonts.set(qn("w:hAnsi"), "Arial Narrow")
-    r_pr.append(r_fonts)
-    bold = OxmlElement("w:b")
-    r_pr.append(bold)
-    sz = OxmlElement("w:sz")
-    sz.set(qn("w:val"), "24")
-    r_pr.append(sz)
-    r.append(r_pr)
-
-    t = OxmlElement("w:t")
-    t.text = "INVENTÁRIO DE RISCOS"
-    r.append(t)
-    p.append(r)
-    anchor_table._tbl.addprevious(p)
-
-
-def _ltcat_sector_cargos_text(sector: Mapping[str, Any]) -> str:
-    return _sector_cargos_text(sector).upper()
-
-
-def _ltcat_company_dict(empresa: str, cnpj: str, data_atual: str, data_final: str, extra: Mapping[str, Any] | None = None) -> dict[str, str]:
-    extra = extra or {}
-    data_criacao = str(extra.get("data_criacao_laudo") or extra.get("datacriacaolaudo") or extra.get("data_avaliacao") or "").strip()
-    return {
-        "empresa": str(empresa or "").strip(),
-        "cnpj": str(cnpj or "").strip(),
-        "data_atual": str(data_atual or "").strip(),
-        "data_final": str(data_final or "").strip(),
-        "endereco": str(extra.get("endereco", "") or "").strip(),
-        "bairro_cidade": str(extra.get("bairro_cidade", "") or "").strip(),
-        "cep": str(extra.get("cep", "") or "").strip(),
-        "cnae": str(extra.get("cnae", extra.get("cnae1", "")) or "").strip(),
-        "descricao_atividade": str(extra.get("descricao_atividade", extra.get("descricao1", "")) or "").strip(),
-        "grau_risco": str(extra.get("grau_risco", extra.get("grau1", "")) or "").strip(),
-        "cnae_secundario": str(extra.get("cnae_secundario", extra.get("cnae2", "")) or "").strip(),
-        "descricao_atividade_secundaria": str(extra.get("descricao_atividade_secundaria", extra.get("descricao2", "")) or "").strip(),
-        "grau_risco_secundario": str(extra.get("grau_risco_secundario", extra.get("grau2", "")) or "").strip(),
-        "funcionarios": str(extra.get("funcionarios", "") or "").strip(),
-        "email": str(extra.get("email", "") or "").strip(),
-        "fone": str(extra.get("fone", "") or "").strip(),
-        "data_avaliacao": data_criacao or str(data_atual or "").strip(),
-        "data_criacao_laudo": data_criacao,
-        "ajuste_psicossocial": str(extra.get("ajuste_psicossocial", "") or "").strip(),
-        "data_da_revisao": str(extra.get("data_da_revisao", extra.get("data_revisao_ajuste", "")) or "").strip(),
-    }
-
-
-def _ltcat_total_funcionarios(sectors: list[Mapping[str, Any]]) -> str:
-    total = 0
-    for sector in sectors:
-        for cargo in sector.get("cargos", []) or []:
-            try:
-                total += int(str(cargo.get("n_func", "")).strip() or "0")
-            except ValueError:
-                pass
-    return str(total) if total else ""
-
-
-def _ltcat_fill_company_table(doc: Document, company: Mapping[str, str], sectors: list[Mapping[str, Any]]) -> None:
-    for table in doc.tables:
-        if len(table.rows) >= 14 and table.cell(0, 0).text.strip().upper() == "EMPRESA":
-            funcionarios = company.get("funcionarios") or _ltcat_total_funcionarios(sectors)
-            values_by_label = {
-                "EMPRESA": company.get("empresa", ""),
-                "ENDEREÇO": company.get("endereco", ""),
-                "BAIRRO / CIDADE": company.get("bairro_cidade", ""),
-                "CEP": company.get("cep", ""),
-                "CNPJ": company.get("cnpj", ""),
-                "CNAE": company.get("cnae", ""),
-                "GRAU DE RISCO": company.get("grau_risco", ""),
-                "CNAE (SECUNDÁRIO)": company.get("cnae_secundario", ""),
-                "GRAU DE RISCO (SECUNDÁRIO)": company.get("grau_risco_secundario", ""),
-                "FUNCIONÁRIOS": funcionarios,
-                "VIGÊNCIA": f"{company.get('data_atual','')} – {company.get('data_final','')}",
-                "EMAIL": company.get("email", ""),
-                "FONE": company.get("fone", ""),
-            }
-            descricao_seen = 0
-            for row in table.rows:
-                label = row.cells[0].text.strip().upper()
-                if label == "DESCRIÇÃO DA ATIVIDADE":
-                    descricao_seen += 1
-                    value = company.get("descricao_atividade_secundaria", "") if descricao_seen == 2 else company.get("descricao_atividade", "")
-                    _ltcat_set_cell_text(row.cells[1], value)
-                elif label in values_by_label:
-                    _ltcat_set_cell_text(row.cells[1], values_by_label[label])
-            break
-
-
-def _ltcat_fill_relacao_funcoes(doc: Document, sectors: list[Mapping[str, Any]], data_atual: str, data_final: str) -> None:
-    relation_tables = [t for t in doc.tables if _ltcat_table_has_text(t, "{{CARGO}}") and _ltcat_table_has_text(t, "{{CBOCARGO}}")]
-    if not relation_tables:
-        return
-    anchor = relation_tables[0]
-    template_tbl = deepcopy(anchor._tbl)
-    for index, sector in enumerate(sectors):
-        new_tbl = deepcopy(template_tbl)
-        _ltcat_insert_tbl_before(anchor, new_tbl)
-        table = Table(new_tbl, doc)
-        _fill_relacao_table(table._tbl, sector, data_atual, data_final)
-        if index < len(sectors) - 1:
-            _ltcat_insert_page_break_before(anchor)
-    _ltcat_remove_table(anchor)
-
-
-def _ltcat_fill_descritivo_setores(doc: Document, sectors: list[Mapping[str, Any]]) -> None:
-    desc_tables = [t for t in doc.tables if _ltcat_table_has_text(t, "PAREDE:") and _ltcat_table_has_text(t, "{{SETOR}}")]
-    if not desc_tables:
-        return
-    anchor = desc_tables[0]
-    template_tbl = deepcopy(anchor._tbl)
-    for index, sector in enumerate(sectors):
-        new_tbl = deepcopy(template_tbl)
-        _ltcat_insert_tbl_before(anchor, new_tbl)
-        table = Table(new_tbl, doc)
-        _ltcat_replace_in_table(table, {"{{SETOR}}": str(sector.get("setor", ""))})
-        if index < len(sectors) - 1:
-            _ltcat_insert_blank_before(anchor)
-    _ltcat_remove_table(anchor)
-
-
-def _ltcat_risk_from_common(risk: Mapping[str, Any]) -> dict[str, Any]:
-    return {
-        "id": str(risk.get("id", "")),
-        "risco": str(risk.get("risco", "") or ""),
-        "tipo_risco": _normalize_option(risk.get("tipo_risco")),
-        "meio_propagacao": str(risk.get("ltcat_meio_propagacao") or risk.get("fontes_circunstancias") or ""),
-        "epis": str(risk.get("epis", "") or ""),
-        "epcs": str(risk.get("epcs", "") or ""),
-        "insalubridade": str(risk.get("ltcat_insalubridade") or "Não"),
-        "grau_insalubridade": str(risk.get("ltcat_grau_insalubridade") or "Não aplicável"),
-        "aposentadoria_especial": str(risk.get("ltcat_aposentadoria_especial") or "Não"),
-        "enquadramento_tecnico": str(risk.get("ltcat_enquadramento_tecnico") or DEFAULT_LTCAT_ENQUADRAMENTO),
-        "parecer_previdenciario": str(risk.get("ltcat_parecer_previdenciario") or DEFAULT_LTCAT_PARECER),
-        "periodicidade_jornada": str(risk.get("ltcat_periodicidade_jornada") or "Mensal (<= 4 horas < 10% jornada)"),
-    }
-
-
-def _ltcat_set_repeated_cells(row, col_start: int, col_end: int, text_value: Any) -> None:
-    for col in range(col_start, min(col_end + 1, len(row.cells))):
-        _ltcat_set_cell_text(row.cells[col], text_value)
-
-
-def _ltcat_fill_single_risk_block(table, start: int, risk: Mapping[str, Any], data_avaliacao: str) -> None:
+def _ltcat_fill_risk_rows(rows, risk: Mapping[str, Any], data_avaliacao: str) -> None:
     tipo = _normalize_option(risk.get("tipo_risco"))
-    fill = TIPO_RISCO_COLORS.get(tipo)
-
-    def row(offset: int):
-        return table.rows[start + offset]
-
-    _ltcat_set_repeated_cells(row(0), 3, 5, tipo)
-    for col in range(3, min(6, len(row(0).cells))):
-        _ltcat_shade_cell(row(0).cells[col], fill)
-        _ltcat_set_cell_font_color(row(0).cells[col], "000000")
-
-    _ltcat_set_repeated_cells(row(1), 3, 5, risk.get("risco", ""))
-    _ltcat_set_repeated_cells(row(2), 3, 5, risk.get("meio_propagacao", ""))
-    _ltcat_set_repeated_cells(row(8), 3, 5, risk.get("epis", ""))
-    _ltcat_set_repeated_cells(row(9), 3, 5, risk.get("epcs", ""))
-
-    if risk.get("periodicidade_jornada") and len(row(12).cells) > 1:
-        _ltcat_set_cell_text(row(12).cells[1], risk.get("periodicidade_jornada", ""))
-    _ltcat_set_repeated_cells(row(12), 5, 5, data_avaliacao)
-
-    _ltcat_set_repeated_cells(row(14), 2, 5, risk.get("insalubridade", ""))
-    _ltcat_set_repeated_cells(row(15), 2, 5, risk.get("grau_insalubridade", ""))
-    _ltcat_set_repeated_cells(row(16), 2, 5, risk.get("enquadramento_tecnico", ""))
-    _ltcat_set_repeated_cells(row(18), 2, 5, risk.get("aposentadoria_especial", ""))
-    _ltcat_set_repeated_cells(row(19), 2, 5, risk.get("parecer_previdenciario", ""))
-
-    replacements = {
-        "{{TIPO DE RISCO}}": tipo,
-        "{{risco}}": risk.get("risco", ""),
-        "{{meiodepropagacao}}": risk.get("meio_propagacao", ""),
-        "{{EPIs}}": risk.get("epis", ""),
-        "{{EPCs}}": risk.get("epcs", ""),
-        "{{datacriacaolaudo}}": data_avaliacao,
-        "{{simounao}}": risk.get("insalubridade", ""),
-        "{{graudeinsalubridade}}": risk.get("grau_insalubridade", ""),
+    color_key = _risk_type_norm_key(tipo)
+    color = next(
+        (fill for name, fill in TIPO_RISCO_COLORS.items() if _risk_type_norm_key(name) == color_key),
+        "D9D9D9",
+    )
+    exposure = _risk_text_value(risk, "tipo_exposicao")
+    if not exposure:
+        exposure = _risk_text_value(risk, "ltcat_periodicidade_jornada")
+        if exposure == "Mensal (<= 4 horas < 10% jornada)":
+            exposure = ""  # Valor inicial da biblioteca anterior, sem duração apurada para o GES.
+    nr15 = _risk_text_value(risk, "ltcat_enquadramento_tecnico")
+    values_by_label = {
+        "DESCRICAO DO AGENTE": _risk_text_value(risk, "descricao_agente", "risco"),
+        "POSSIVEIS LESOES OU AGRAVOS A SAUDE": _risk_text_value(risk, "possiveis_lesoes"),
+        "FONTES GERADORAS": _risk_text_value(risk, "fontes_circunstancias"),
+        "MEIO DE PROPAGACAO": _risk_text_value(risk, "ltcat_meio_propagacao", "meio_propagacao"),
+        "VIA DE EXPOSICAO": _risk_text_value(risk, "ltcat_via_exposicao", "via_exposicao", "via"),
+        "TIPO DE EXPOSICAO": exposure,
+        "METODOLOGIA": _risk_text_value(risk, "ltcat_metodologia", "metodologia"),
+        "PROCEDIMENTOS DE AVALIACAO": _risk_text_value(risk, "ltcat_procedimentos_avaliacao", "procedimentos_avaliacao", "procedimentos"),
+        "EPI": _risk_text_value(risk, "epis"),
+        "EPI RECOMENDADOS": _risk_text_value(risk, "epis"),
+        "EPC": _risk_text_value(risk, "epcs"),
+        "EPC RECOMENDADOS": _risk_text_value(risk, "epcs"),
+        "MEDIDAS ADMINISTRATIVAS": _risk_text_value(risk, "medidas", "acoes"),
+        "MEDIDAS ADMINISTRATIVAS RECOMENDADAS": _risk_text_value(risk, "medidas", "acoes"),
+        "DATA BASE DA AVALIACAO": _risk_text_value(risk, "ltcat_data_avaliacao", "data_avaliacao", default=data_avaliacao),
+        "NR 15 ENQUADRAMENTO INSALUBRIDADE": nr15,
+        "GRAU DE INSALUBRIDADE": _risk_text_value(risk, "ltcat_grau_insalubridade") if nr15 else "",
+        "APOSENTADORIA ESPECIAL PARECER PREVIDENCIARIO": _risk_text_value(risk, "ltcat_parecer_previdenciario"),
+        "CODIGO DO E SOCIAL": _risk_text_value(risk, "codigo_esocial", "codigo_e_social"),
     }
-    for off in range(0, 25):
-        if start + off >= len(table.rows):
-            continue
-        for cell in table.rows[start + off].cells:
-            for paragraph in cell.paragraphs:
-                _replace_text_in_paragraph(paragraph, replacements)
-
-
-def _ltcat_fill_risk_table(table, sector: Mapping[str, Any], risks: list[Mapping[str, Any]], data_avaliacao: str) -> None:
-    _ltcat_replace_in_table(table, {
-        "{{SETOR}}": str(sector.get("setor", "")),
-        "{{CARGOS}}": _ltcat_sector_cargos_text(sector),
-    })
-    original_block_rows = [deepcopy(table.rows[i]._tr) for i in range(4, len(table.rows))]
-    for _ in range(max(0, len(risks) - 1)):
-        for tr in original_block_rows:
-            table._tbl.append(deepcopy(tr))
-    block_size = len(original_block_rows)
-    for index, risk in enumerate(risks):
-        _ltcat_fill_single_risk_block(table, 4 + index * block_size, risk, data_avaliacao)
+    for row in rows:
+        cells = row.findall(qn("w:tc"))
+        label = _risk_type_norm_key(_xml_text(cells[0]))
+        _set_row_cant_split(row)
+        if label == "PERIGO FATOR DE RISCO":
+            _set_cell_shading(cells[0], color)
+            _set_labeled_row_value(row, tipo, fill=color)
+        elif label in values_by_label:
+            _set_labeled_row_value(row, values_by_label[label] or "Não informado.")
 
 
 def _ltcat_fill_riscos_area(doc: Document, groups: list[Mapping[str, Any]], data_avaliacao: str) -> None:
-    # O modelo atual de LTCAT não possui mais o texto literal "AUSÊNCIA DE RISCOS";
-    # ele traz uma tabela com {{SETOR}}, {{CARGOS}} e um parecer de ausência.
-    # A detecção antiga dependia daquele texto literal e por isso deixava os
-    # placeholders no documento, sem inserir os riscos selecionados por GES.
-    absence_tables = [t for t in doc.tables if _ltcat_is_absence_template_table(t)]
-    risk_tables = [t for t in doc.tables if _ltcat_is_risk_template_table(t)]
-    if not risk_tables:
-        return
-
-    risk_anchor = risk_tables[0]
-    absence_anchor = absence_tables[0] if absence_tables else risk_anchor
-    insertion_anchor = absence_anchor
-    absence_template = deepcopy(absence_anchor._tbl) if absence_tables else None
-    risk_template = deepcopy(risk_anchor._tbl)
-
-    _ltcat_remove_inventory_heading_paragraphs(doc)
-    _ltcat_insert_inventory_heading_before(insertion_anchor)
-
+    absence_table = _find_table_xml(doc, ["{{SETOR}}", "{{CARGOS}}", "{{LTCAT_SEM_AGENTES}}"])
+    risk_table = _find_table_xml(doc, ["{{SETOR}}", "{{CARGOS}}", "{{TIPO DE RISCO}}", "{{LTCAT_ESOCIAL}}"])
     for index, group in enumerate(groups):
+        if index:
+            absence_table.addprevious(_page_break_paragraph())
         sector = group["sector"]
-        if index > 0:
-            _ltcat_insert_page_break_before(insertion_anchor)
-        raw_risks = group.get("risks") or []
-        risks = [_ltcat_risk_from_common(risk) for risk in raw_risks]
-        risks = [risk for risk in risks if _is_ltcat_environmental_type(risk.get("tipo_risco"))]
+        risks = group["risks"]
+        table = deepcopy(risk_table if risks else absence_table)
+        absence_table.addprevious(table)
+        table_rows = table.findall(qn("w:tr"))
+        _set_cell_text(_row_cell(table_rows[0], 0), sector["setor"])
+        _set_cell_text(_row_cell(table_rows[2], 0), _sector_cargos_text(sector).upper())
         if risks:
-            new_tbl = deepcopy(risk_template)
-            _ltcat_insert_tbl_before(insertion_anchor, new_tbl)
-            table = Table(new_tbl, doc)
-            _ltcat_fill_risk_table(table, sector, risks, data_avaliacao)
-        elif absence_template is not None:
-            new_tbl = deepcopy(absence_template)
-            _ltcat_insert_tbl_before(insertion_anchor, new_tbl)
-            table = Table(new_tbl, doc)
-            _ltcat_replace_in_table(table, {
-                "{{SETOR}}": str(sector.get("setor", "")),
-                "{{CARGOS}}": _ltcat_sector_cargos_text(sector),
-            })
-    if absence_tables:
-        _ltcat_remove_table(absence_anchor)
-    if risk_anchor is not absence_anchor:
-        _ltcat_remove_table(risk_anchor)
-    elif not absence_tables:
-        _ltcat_remove_table(risk_anchor)
-
-
-def _ltcat_fill_signature(doc: Document, company: Mapping[str, str]) -> None:
-    for table in doc.tables:
-        if _ltcat_table_has_text(table, "RESPONSÁVEL LEGAL DA EMPRESA") and _ltcat_table_has_text(table, "{{empresa}}"):
-            _ltcat_replace_in_table(table, {
-                "{{empresa}}": company.get("empresa", ""),
-                "{{DATACRIACAOLAUDO}}": company.get("data_criacao_laudo") or company.get("data_avaliacao") or company.get("data_atual", ""),
-                "{{datacriacaolaudo}}": company.get("data_criacao_laudo") or company.get("data_avaliacao") or company.get("data_atual", ""),
-            })
-
-
-def _sanitize_ltcat_groups(groups: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    clean_groups: list[dict[str, Any]] = []
-    for group in groups:
-        sector = _sanitize_sector(group.get("sector") or {})
-        risks = [risk for risk in (group.get("risks") or []) if risk]
-        if sector.get("setor"):
-            clean_groups.append({"sector": sector, "risks": risks})
-    return clean_groups
+            for header_row in table_rows[:4]:
+                _set_row_cant_split(header_row)
+                row_properties = header_row.get_or_add_trPr()
+                if row_properties.find(qn("w:tblHeader")) is None:
+                    row_properties.append(OxmlElement("w:tblHeader"))
+            risk_rows = table_rows[4:]
+            for row in risk_rows:
+                table.remove(row)
+            for risk in risks:
+                block = [deepcopy(row) for row in risk_rows]
+                _ltcat_fill_risk_rows(block, risk, data_avaliacao)
+                table.extend(block)
+        else:
+            _set_cell_text(
+                _row_cell(table_rows[4], 0),
+                "Nenhum agente ambiental foi registrado para este GES na seleção do laudo. "
+                "A caracterização técnica e o código do eSocial dependem dos registros de avaliação aplicáveis.",
+            )
+    absence_table.getparent().remove(absence_table)
+    risk_table.getparent().remove(risk_table)
 
 
 def generate_complete_ltcat_docx(
@@ -2455,24 +2224,56 @@ def generate_complete_ltcat_docx(
 
     data_atual = (data_atual or datetime.now().strftime("%m/%Y")).strip()
     data_final = (data_final or "").strip()
-    company = _ltcat_company_dict(empresa, cnpj, data_atual, data_final, company_extra)
+    extra = company_extra or {}
+    company = _company_dict_for_docs(empresa, cnpj, data_atual, data_final, extra)
+    data_avaliacao = _risk_text_value(extra, "ltcat_data_avaliacao", "data_avaliacao")
+    data_emissao = _risk_text_value(extra, "data_criacao_laudo", "datacriacaolaudo", default=data_atual)
+    sectors = [group["sector"] for group in groups]
+    num_riscos = sum(len(group["risks"]) for group in groups)
+    counts = [cargo["n_func"] for sector in sectors for cargo in sector["cargos"]]
+    has_complete_counts = all(sector["cargos"] for sector in sectors) and all(count.isdecimal() for count in counts)
+    sector_total = str(sum(map(int, counts))) if has_complete_counts else "Não informado."
+    company["funcionarios"] = company["funcionarios"] or sector_total
+    escopo = (
+        f"Os Grupos de Exposição Similar (GES) selecionados para o LTCAT de {empresa} são "
+        f"{', '.join(sector['setor'] for sector in sectors)}. "
+        "O LTCAT caracteriza as condições ambientais para fins de comprovação previdenciária, "
+        "elaboração do PPP e suporte ao evento S-2240 do eSocial. "
+        "A análise de insalubridade é apresentada separadamente."
+    )
+    quantidade = (
+        "Foi incluído 1 registro de agente ambiental"
+        if num_riscos == 1 else f"Foram incluídos {num_riscos} registros de agentes ambientais"
+    )
+    conclusao = (
+        f"{quantidade} nas fichas dos GES selecionados. "
+        "Os pareceres de insalubridade e de atividade especial devem ser fundamentados nos "
+        "registros de avaliação das respectivas condições de trabalho."
+    )
+    replacements = {
+        **_company_replacements(company),
+        "{{NOME FANTASIA}}": _risk_text_value(extra, "pgr_nome_fantasia", "nome_fantasia", default="Não informado."),
+        "{{LTCAT_MES_EMISSAO}}": _doc_month_year_text(data_emissao),
+        "{{LTCAT_EMISSAO}}": data_emissao,
+        "{{LTCAT_PERIODO}}": _vigencia_text(data_atual, data_final),
+        "{{LTCAT_AVALIACAO}}": data_avaliacao or "Não informada.",
+        "{{LTCAT_ABRANGENCIA}}": escopo,
+        "{{LTCAT_CONCLUSAO}}": conclusao,
+    }
 
     doc = Document(str(TEMPLATE_LTCAT_COMPLETO_PATH))
-    sectors = [group["sector"] for group in groups]
-    data_avaliacao = company.get("data_avaliacao") or data_atual
-
-    _insert_psychosocial_revision_line(doc, company)
-    _replace_doc_placeholders(doc, _company_replacements(company))
-    _ltcat_fill_company_table(doc, company, sectors)
-    _ltcat_fill_relacao_funcoes(doc, sectors, data_atual, data_final)
-    _ltcat_fill_descritivo_setores(doc, sectors)
+    relation = _find_table_xml(doc, ["{{CARGO}}", "{{CBOCARGO}}", "{{DESCRIÇÃO ATIVIDADE}}"])
+    desc = _find_table_xml(doc, ["PAREDE:", "{{SETOR}}", "{{VENTILACAO}}"])
+    _replace_xml_element_with(relation.getparent(), relation, _build_relacao_elements(relation, sectors, data_atual, data_final))
+    _replace_xml_element_with(desc.getparent(), desc, _build_descritivo_elements(desc, sectors))
     _ltcat_fill_riscos_area(doc, groups, data_avaliacao)
-    _ltcat_fill_signature(doc, company)
+    _replace_doc_placeholders(doc, replacements)
 
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    save_docx_with_default_font(doc, output_path)
+    doc.save(output_path)
     return output_path
+
 
 # ---------------------------------------------------------------------------
 # AET - ANÁLISE ERGONÔMICA DO TRABALHO
@@ -3496,14 +3297,14 @@ def _pgr_risk_replacements(risk: Mapping[str, Any]) -> dict[str, str]:
     tipo = _normalize_option(risk.get("tipo_risco"))
     descricao = _risk_text_value(risk, "descricao_agente", "risco")
     fontes = _risk_text_value(risk, "fontes_circunstancias", default="Durante o processo de trabalho.")
-    meio = _risk_text_value(risk, "meio_propagacao", "ltcat_meio_propagacao", default=fontes)
-    via = _risk_text_value(risk, "via_exposicao", "via", default="Conforme contato, proximidade ou exposição durante a atividade.")
-    tipo_exposicao = _risk_text_value(risk, "tipo_exposicao", "ltcat_periodicidade_jornada", default="Habitual/intermitente, conforme rotina do GES.")
+    meio = _risk_text_value(risk, "meio_propagacao", "ltcat_meio_propagacao", default="Não informado.")
+    via = _risk_text_value(risk, "via_exposicao", "via", default="Não informada.")
+    tipo_exposicao = _risk_text_value(risk, "tipo_exposicao", default="Não informado.")
     procedimentos = _risk_text_value(
         risk,
         "procedimentos_avaliacao",
         "procedimentos",
-        default="Avaliação qualitativa por inspeção, observação das atividades e análise das condições de trabalho.",
+        default="Não informados.",
     )
     medidas = _risk_text_value(risk, "medidas", "acoes", default="Manter medidas preventivas e corretivas conforme plano de ação.")
     return {
@@ -3520,6 +3321,7 @@ def _pgr_risk_replacements(risk: Mapping[str, Any]) -> dict[str, str]:
         "{{viadeexposição}}": via,
         "{{TIPO}}": tipo_exposicao,
         "{{tempodeexposição}}": tipo_exposicao,
+        "{{Metodologia}}": _risk_text_value(risk, "metodologia", default="Não informada."),
         "{{PROCEDIMENTOS}}": procedimentos,
         "{{EPI}}": _risk_text_value(risk, "epis"),
         "{{EPIs}}": _risk_text_value(risk, "epis"),
@@ -3536,13 +3338,22 @@ def _fill_pgr_risk_rows(risk_rows: list, risk: Mapping[str, Any]) -> None:
     if len(risk_rows) < 4:
         raise ValueError("O bloco de risco do PGR precisa manter as linhas básicas do risco.")
     tipo = _normalize_option(risk.get("tipo_risco"))
-    fill = TIPO_RISCO_COLORS.get(tipo)
+    risk_type_key = _risk_type_norm_key(tipo)
+    fill = risk.get("pgr_cor_tipo") or next(
+        (color for name, color in TIPO_RISCO_COLORS.items() if _risk_type_norm_key(name) == risk_type_key),
+        "D9D9D9",
+    )
     replacements = _pgr_risk_replacements(risk)
 
     for row in risk_rows:
-        label = _risk_type_norm_key(_xml_text(row))
-        if "PERIGO FATOR DE RISCO" in label:
-            _set_labeled_row_value(row, tipo, fill=fill, font_color="000000")
+        cells = row.findall(qn("w:tc"))
+        if not cells:
+            continue
+        label = _risk_type_norm_key(_xml_text(cells[0]))
+        if label == "PERIGO FATOR DE RISCO":
+            _set_cell_shading(cells[0], fill)
+            _set_cell_text(cells[0], _xml_text(cells[0]))
+            _set_labeled_row_value(row, tipo, fill=fill)
         elif "DESCRICAO DO AGENTE" in label:
             _set_labeled_row_value(row, replacements["{{risco}}"])
         elif "POSSIVEIS LESOES" in label:
@@ -3555,6 +3366,8 @@ def _fill_pgr_risk_rows(risk_rows: list, risk: Mapping[str, Any]) -> None:
             _set_labeled_row_value(row, replacements["{{VIA}}"])
         elif "TIPO DE EXPOSICAO" in label:
             _set_labeled_row_value(row, replacements["{{TIPO}}"])
+        elif label == "METODOLOGIA":
+            _set_labeled_row_value(row, replacements["{{Metodologia}}"])
         elif "PROCEDIMENTOS DE AVALIACAO" in label:
             _set_labeled_row_value(row, replacements["{{PROCEDIMENTOS}}"])
         elif label.strip() == "EPI" or label.startswith("EPI "):
@@ -3575,16 +3388,8 @@ def _fill_pgr_risk_rows(risk_rows: list, risk: Mapping[str, Any]) -> None:
         _xml_replace_text(row, replacements)
 
 
-def _risk_block_end_index_for_pgr(rows: list) -> int:
-    for index in range(4, len(rows)):
-        text = _risk_type_norm_key(_xml_text(rows[index]))
-        if "GRAU DE NIVEL DE RISCO" in text or ("SEVERIDADE" in text and "NIVEL DE RISCO" in text):
-            return index + 1
-    for index in range(4, len(rows)):
-        text = _risk_type_norm_key(_xml_text(rows[index]))
-        if "CONTROLES EXISTENTES" in text or "NENHUM FATOR" in text:
-            return index
-    return len(rows)
+_PGR_CONTROLS_LABEL = "CONTROLES EXISTENTES NO GES E SUA EFICÁCIA"
+_PGR_PSYCHOSOCIAL_ABSENCE = "NENHUM FATOR DE RISCO PSICOSSOCIAL FOI IDENTIFICADO PARA O GES"
 
 
 def _fill_pgr_sector_table(table_xml, sector: Mapping[str, Any], risks: list[Mapping[str, Any]]) -> None:
@@ -3597,15 +3402,23 @@ def _fill_pgr_sector_table(table_xml, sector: Mapping[str, Any], risks: list[Map
     _set_cell_text(_row_cell(rows[0], 0), sector.get("setor", ""))
     _set_cell_text(_row_cell(rows[2], 0), _sector_cargos_text(sector))
 
-    block_end = _risk_block_end_index_for_pgr(rows)
-    risk_template_rows = [deepcopy(row) for row in rows[4:block_end]]
+    controls_row = None
+    absence_row = None
+    for row in rows[4:]:
+        label = _risk_type_norm_key(_xml_text(row))
+        if label == _risk_type_norm_key(_PGR_CONTROLS_LABEL):
+            controls_row = row
+        elif label == _risk_type_norm_key(_PGR_PSYCHOSOCIAL_ABSENCE):
+            absence_row = row
+            table_xml.remove(row)
+
+    risk_template_rows = rows[4:rows.index(controls_row)] if controls_row is not None else rows[4:]
+    risk_template_rows = [row for row in risk_template_rows if row.getparent() is table_xml]
     if not risk_template_rows:
         raise ValueError("Não encontrei o bloco-modelo de risco no PGR.")
 
-    # Remove linhas extras de risco já deixadas no modelo e recria somente as necessárias.
-    # O índice precisa considerar tblPr/tblGrid no XML, não apenas o número da linha.
-    insertion_index = list(table_xml).index(rows[4])
-    for row in list(rows[4:block_end]):
+    insertion_index = list(table_xml).index(risk_template_rows[0])
+    for row in risk_template_rows:
         table_xml.remove(row)
     for risk in risks:
         block_rows = [deepcopy(row) for row in risk_template_rows]
@@ -3614,15 +3427,14 @@ def _fill_pgr_sector_table(table_xml, sector: Mapping[str, Any], risks: list[Map
             table_xml.insert(insertion_index, block_row)
             insertion_index += 1
 
-    has_psychosocial = any(_is_psychosocial_type(risk.get("tipo_risco")) for risk in risks)
-    phrase_template = None
-    for row in list(table_xml.findall(qn("w:tr"))):
-        if "NENHUM FATOR DE RISCO PSICOSSOCIAL" in _xml_text(row).upper():
-            if phrase_template is None:
-                phrase_template = deepcopy(row)
-            table_xml.remove(row)
-    if not has_psychosocial and phrase_template is not None:
-        table_xml.append(phrase_template)
+    has_psychosocial = any("PSICOSSOCIA" in _risk_type_norm_key(risk.get("tipo_risco")) for risk in risks)
+    confirmed_absence = sector.get("psicossocial_ausencia_confirmada") in (True, "1")
+    if confirmed_absence and not has_psychosocial:
+        if absence_row is None and controls_row is not None:
+            absence_row = deepcopy(controls_row)
+            _set_cell_text(_row_cell(absence_row, 0), _PGR_PSYCHOSOCIAL_ABSENCE)
+        if absence_row is not None:
+            table_xml.append(absence_row)
 
 
 def generate_complete_pgr_docx(
@@ -3642,8 +3454,8 @@ def generate_complete_pgr_docx(
         raise ValueError("Preencha o nome da empresa para gerar o PGR completo.")
     if not cnpj or not str(cnpj).strip():
         raise ValueError("Preencha o CNPJ da empresa para gerar o PGR completo.")
-    if not TEMPLATE_PGR_COMPLETO_PATH.exists():
-        raise FileNotFoundError(f"Modelo PGR completo não encontrado: {TEMPLATE_PGR_COMPLETO_PATH}")
+    if not TEMPLATE_PGR_2026_PATH.exists():
+        raise FileNotFoundError(f"Modelo PGR completo não encontrado: {TEMPLATE_PGR_2026_PATH}")
 
     groups = _sanitize_sector_risk_groups(items) if _is_grouped_payload(items) else [{"sector": {"setor": "", "cargos": []}, "risks": items}]
     if not groups:
@@ -3655,7 +3467,7 @@ def generate_complete_pgr_docx(
     data_final = (data_final or "").strip()
     company = _company_dict_for_docs(empresa, cnpj, data_atual, data_final, company_extra)
 
-    doc = Document(str(TEMPLATE_PGR_COMPLETO_PATH))
+    doc = Document(str(TEMPLATE_PGR_2026_PATH))
     relation_table = _find_table_xml(doc, ["{{CARGO}}", "{{CBOCARGO}}", "{{N°FUNC}}", "{{DESCRIÇÃO ATIVIDADE}}"])
     descritivo_table = _find_table_xml(doc, ["PAREDE:", "{{SETOR}}", "VENTILAÇÃO:"])
     risco_pgr_table = _find_table_xml(doc, ["{{CARGOS}}", "{{risco}}", "{{GRAU DE NIVEL DE RISCO}}"])
@@ -3668,20 +3480,30 @@ def generate_complete_pgr_docx(
     _replace_xml_element_with(relation_table.getparent(), relation_table, _build_relacao_elements(relation_table, sectors, data_atual, data_final))
     _replace_xml_element_with(descritivo_table.getparent(), descritivo_table, _build_descritivo_elements(descritivo_table, sectors))
     _replace_xml_element_with(risco_pgr_table.getparent(), risco_pgr_table, _build_risco_pgr_elements(risco_pgr_table, groups, break_before_first=False))
-    plano_elements = _build_action_plan_elements(plano_table, groups, data_atual=data_atual, data_final=data_final)
-    _replace_xml_element_with(plano_table.getparent(), plano_table, plano_elements)
-    if plano_elements:
-        _put_table_section_landscape(doc, plano_elements[0], "PLANO DE AÇÃO")
+    # O modelo já delimita a seção em paisagem do plano de ação.
+    previous_paragraph = plano_table.getprevious()
+    for page_break in previous_paragraph.xpath("./w:r/w:br[@w:type='page']"):
+        page_break.getparent().remove(page_break)
+    _fill_action_plan_table_xml(plano_table, groups, data_atual, data_final)
 
-    _fill_company_identification_tables(doc, company, sectors)
+    data = company_extra or {}
+    replacements = _company_replacements(company)
+    replacements.update({
+        "{{NOME FANTASIA}}": data.get("pgr_nome_fantasia") or "Não informado.",
+        "{{ATIVIDADECNAE}}": company.get("descricao_atividade"),
+        "{{ATIVIDADECNAE2}}": company.get("descricao_atividade_secundaria"),
+        "{{GRAUCNAE}}": company.get("grau_risco"),
+        "{{NUMFUNCIONARIOS}}": company.get("funcionarios") or _total_funcionarios_from_sectors(sectors),
+        "{{DATACRIACAO}}": company.get("data_criacao_laudo") or company.get("data_avaliacao"),
+    })
+    replacements.update(pgr_section_replacements(company, groups, data))
     _insert_psychosocial_revision_line(doc, company)
-    _replace_doc_placeholders(doc, _company_replacements(company))
+    _replace_doc_placeholders(doc, replacements)
     _compact_first_page_date_block(doc)
-    _compact_known_static_spacers(doc)
 
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    save_docx_with_default_font(doc, output_path)
+    doc.save(output_path)
     return output_path
 
 
@@ -3692,7 +3514,11 @@ def _fill_pcmso_risk_rows(risk_rows: list, risk: Mapping[str, Any]) -> None:
     descricao = _risk_text_value(risk, "descricao_agente", "risco")
     possiveis = _risk_text_value(risk, "possiveis_lesoes")
     fontes = _risk_text_value(risk, "fontes_circunstancias", default="Durante o processo de trabalho.")
-    fill = TIPO_RISCO_COLORS.get(tipo)
+    type_key = _risk_type_norm_key(tipo)
+    fill = risk.get("pgr_cor_tipo") or next(
+        (color for name, color in TIPO_RISCO_COLORS.items() if _risk_type_norm_key(name) == type_key),
+        "D9D9D9",
+    )
     replacements = {
         "{{TIPO DE RISCO}}": tipo,
         "{{risco}}": descricao,
@@ -3701,8 +3527,10 @@ def _fill_pcmso_risk_rows(risk_rows: list, risk: Mapping[str, Any]) -> None:
         "{{fontesgeradoras}}": fontes,
     }
     for row in risk_rows:
-        label = _risk_type_norm_key(_xml_text(row))
-        if "PERIGO FATOR DE RISCO" in label:
+        first_cell = _row_cell(row, 0)
+        label = _risk_type_norm_key(_xml_text(first_cell))
+        if label == "PERIGO FATOR DE RISCO":
+            _set_cell_shading(first_cell, fill)
             _set_labeled_row_value(row, tipo, fill=fill, font_color="000000")
         elif "DESCRICAO DO AGENTE" in label:
             _set_labeled_row_value(row, descricao)
@@ -3711,6 +3539,7 @@ def _fill_pcmso_risk_rows(risk_rows: list, risk: Mapping[str, Any]) -> None:
         elif "FONTES" in label:
             _set_labeled_row_value(row, fontes)
         _xml_replace_text(row, replacements)
+        _set_row_cant_split(row)
 
 
 def _fill_pcmso_exam_row(row_xml, exam: Mapping[str, Any]) -> None:
@@ -3728,6 +3557,7 @@ def _fill_pcmso_exam_row(row_xml, exam: Mapping[str, Any]) -> None:
     ]
     for cell, value in zip(cells[:7], values):
         _set_cell_text(cell, value)
+    _set_row_cant_split(row_xml)
 
 
 def _pcmso_fill_exam_table(table_xml, exams: list[Mapping[str, Any]]) -> None:
@@ -3750,6 +3580,10 @@ def _pcmso_fill_exam_table(table_xml, exams: list[Mapping[str, Any]]) -> None:
         _fill_pcmso_exam_row(new_row, exam)
         table_xml.insert(insert_index, new_row)
         insert_index += 1
+
+
+def _has_pcmso_psychosocial_risk(risks: Iterable[Mapping[str, Any]]) -> bool:
+    return any("PSICOSSOCIA" in _risk_type_norm_key(risk.get("tipo_risco")) for risk in risks)
 
 
 def _fill_pcmso_riscos_sector_table(table_xml, sector: Mapping[str, Any], risks: list[Mapping[str, Any]], exams: list[Mapping[str, Any]]) -> None:
@@ -3785,8 +3619,9 @@ def _fill_pcmso_riscos_sector_table(table_xml, sector: Mapping[str, Any], risks:
             table_xml.insert(insert_index, block_row)
             insert_index += 1
 
-    if not any(_is_psychosocial_type(risk.get("tipo_risco")) for risk in risks):
+    if not _has_pcmso_psychosocial_risk(risks):
         for phrase in phrase_rows:
+            _set_row_cant_split(phrase)
             table_xml.insert(insert_index, phrase)
             insert_index += 1
 
@@ -3814,7 +3649,7 @@ def _build_pcmso_riscos_elements(template_table_xml, groups: list[Mapping[str, A
         table = deepcopy(template_table_xml)
         _fill_pcmso_riscos_sector_table(table, group["sector"], group["risks"], group.get("exams", []))
         elements.append(table)
-        if phrase_table_xml is not None and not any(_is_psychosocial_type(risk.get("tipo_risco")) for risk in group.get("risks", [])):
+        if phrase_table_xml is not None and not _has_pcmso_psychosocial_risk(group["risks"]):
             elements.append(deepcopy(phrase_table_xml))
         if exams_table_xml is not None:
             exam_table = deepcopy(exams_table_xml)
@@ -3839,7 +3674,7 @@ def _replace_pcmso_riscos_area(doc: Document, groups: list[Mapping[str, Any]]) -
     risk_template = deepcopy(risco_table)
     phrase_template = deepcopy(phrase_table) if phrase_table is not None and phrase_table is not risco_table else None
     exams_template = deepcopy(exams_table) if exams_table is not None and exams_table is not risco_table else None
-    generated = [_page_break_paragraph()] + _build_pcmso_riscos_elements(risk_template, groups, True, phrase_template, exams_template)
+    generated = _build_pcmso_riscos_elements(risk_template, groups, True, phrase_template, exams_template)
 
     parent = risco_table.getparent()
     index = list(parent).index(risco_table)
@@ -3850,96 +3685,3 @@ def _replace_pcmso_riscos_area(doc: Document, groups: list[Mapping[str, Any]]) -
         _remove_element(exams_table)
     for offset, element in enumerate(generated):
         parent.insert(index + offset, element)
-
-
-def _ltcat_risk_from_common(risk: Mapping[str, Any]) -> dict[str, Any]:
-    fontes = _risk_text_value(risk, "fontes_circunstancias", default="Durante o processo de trabalho.")
-    meio = _risk_text_value(risk, "ltcat_meio_propagacao", "meio_propagacao", default=fontes)
-    return {
-        "id": str(risk.get("id", "")),
-        "risco": _risk_text_value(risk, "descricao_agente", "risco"),
-        "tipo_risco": _normalize_option(risk.get("tipo_risco")),
-        "possiveis_lesoes": _risk_text_value(risk, "possiveis_lesoes"),
-        "meio_propagacao": meio,
-        "fontes_geradoras": fontes,
-        "via_exposicao": _risk_text_value(risk, "via_exposicao", "via", default=meio),
-        "tipo_exposicao": _risk_text_value(risk, "tipo_exposicao", "ltcat_periodicidade_jornada", default="Habitual/intermitente, conforme rotina do GES."),
-        "procedimentos_avaliacao": _risk_text_value(risk, "procedimentos_avaliacao", "procedimentos", default="Inspeção técnica dos postos e rotinas de trabalho; observação das atividades; análise da utilização de EPIs/EPCs e verificação das medidas de prevenção.") ,
-        "epis": _risk_text_value(risk, "epis"),
-        "epcs": _risk_text_value(risk, "epcs"),
-        "medidas_administrativas": _risk_text_value(risk, "medidas", "acoes", default="Monitoramento do risco"),
-        "insalubridade": _risk_text_value(risk, "ltcat_insalubridade", default="Não"),
-        "grau_insalubridade": _risk_text_value(risk, "ltcat_grau_insalubridade", default="Não aplicável"),
-        "aposentadoria_especial": _risk_text_value(risk, "ltcat_aposentadoria_especial", default="Não"),
-        "enquadramento_tecnico": _risk_text_value(risk, "ltcat_enquadramento_tecnico", default=DEFAULT_LTCAT_ENQUADRAMENTO),
-        "parecer_previdenciario": _risk_text_value(risk, "ltcat_parecer_previdenciario", default=DEFAULT_LTCAT_PARECER),
-        "periodicidade_jornada": _risk_text_value(risk, "ltcat_periodicidade_jornada", default="Habitual/intermitente, conforme rotina do GES."),
-        "codigo_esocial": _risk_text_value(risk, "codigo_esocial", "codigo_e_social", default="NÃO APLICÁVEL"),
-    }
-
-
-def _ltcat_fill_single_risk_block(table, start: int, risk: Mapping[str, Any], data_avaliacao: str) -> None:
-    tipo = _normalize_option(risk.get("tipo_risco"))
-    fill = TIPO_RISCO_COLORS.get(tipo)
-    aposentadoria_parecer = _risk_text_value(risk, "aposentadoria_especial", default="Não")
-    parecer = _risk_text_value(risk, "parecer_previdenciario")
-    if parecer and parecer.upper() not in aposentadoria_parecer.upper():
-        aposentadoria_parecer = f"{aposentadoria_parecer}. {parecer}"
-
-    replacements = {
-        "{{TIPO DE RISCO}}": tipo,
-        "{{risco}}": _risk_text_value(risk, "risco"),
-        "{{Possíveis lesões ou agravos a saúde}}": _risk_text_value(risk, "possiveis_lesoes"),
-        "{{ Possíveis lesões ou agravos a saúde}}": _risk_text_value(risk, "possiveis_lesoes"),
-        "{{meiodepropagacao}}": _risk_text_value(risk, "meio_propagacao"),
-        "{{fontesgeradoras}}": _risk_text_value(risk, "fontes_geradoras"),
-        "{{viadeexposição}}": _risk_text_value(risk, "via_exposicao"),
-        "{{tempodeexposição}}": _risk_text_value(risk, "tipo_exposicao", "periodicidade_jornada"),
-        "{{EPIs}}": _risk_text_value(risk, "epis"),
-        "{{EPCs}}": _risk_text_value(risk, "epcs"),
-        "{{data criação do laudo}}": data_avaliacao,
-        "{{datacriacaolaudo}}": data_avaliacao,
-        "{{simounao}}": _risk_text_value(risk, "insalubridade"),
-        "{{graudeinsalubridade}}": _risk_text_value(risk, "grau_insalubridade"),
-        "{{NÃO APLICÁVEL, CASO NÃO HAJA CÓDIGO}}": _risk_text_value(risk, "codigo_esocial", default="NÃO APLICÁVEL"),
-    }
-
-    for offset in range(0, 40):
-        row_index = start + offset
-        if row_index >= len(table.rows):
-            break
-        row_xml = table.rows[row_index]._tr
-        norm = _risk_type_norm_key(_xml_text(row_xml))
-        if "PERIGO FATOR DE RISCO" in norm:
-            _set_labeled_row_value(row_xml, tipo, fill=fill, font_color="000000")
-        elif "DESCRICAO DO AGENTE" in norm:
-            _set_labeled_row_value(row_xml, replacements["{{risco}}"])
-        elif "POSSIVEIS LESOES" in norm:
-            _set_labeled_row_value(row_xml, replacements["{{Possíveis lesões ou agravos a saúde}}"])
-        elif "MEIO DE PROPAGACAO" in norm:
-            _set_labeled_row_value(row_xml, replacements["{{meiodepropagacao}}"])
-        elif "FONTES GERADORAS" in norm:
-            _set_labeled_row_value(row_xml, replacements["{{fontesgeradoras}}"])
-        elif "VIA DE EXPOSICAO" in norm:
-            _set_labeled_row_value(row_xml, replacements["{{viadeexposição}}"])
-        elif "TIPO DE EXPOSICAO" in norm:
-            _set_labeled_row_value(row_xml, replacements["{{tempodeexposição}}"])
-        elif "PROCEDIMENTOS DE AVALIACAO" in norm:
-            _set_labeled_row_value(row_xml, _risk_text_value(risk, "procedimentos_avaliacao"))
-        elif norm.strip() == "EPI" or norm.startswith("EPI "):
-            _set_labeled_row_value(row_xml, replacements["{{EPIs}}"])
-        elif norm.strip() == "EPC" or norm.startswith("EPC "):
-            _set_labeled_row_value(row_xml, replacements["{{EPCs}}"])
-        elif "MEDIDAS ADMINISTRATIVAS" in norm:
-            _set_labeled_row_value(row_xml, _risk_text_value(risk, "medidas_administrativas", default="Monitoramento do risco"))
-        elif "DATA BASE DA AVALIACAO" in norm:
-            _set_labeled_row_value(row_xml, data_avaliacao)
-        elif "NR 15" in norm and "INSALUBRIDADE" in norm:
-            _set_labeled_row_value(row_xml, _risk_text_value(risk, "enquadramento_tecnico"))
-        elif "GRAU DE INSALUBRIDADE" in norm:
-            _set_labeled_row_value(row_xml, replacements["{{graudeinsalubridade}}"])
-        elif "APOSENTADORIA ESPECIAL" in norm:
-            _set_labeled_row_value(row_xml, aposentadoria_parecer)
-        elif "CODIGO DO E SOCIAL" in norm or "CODIGO DO ESOCIAL" in norm:
-            _set_labeled_row_value(row_xml, replacements["{{NÃO APLICÁVEL, CASO NÃO HAJA CÓDIGO}}"])
-        _xml_replace_text(row_xml, replacements)

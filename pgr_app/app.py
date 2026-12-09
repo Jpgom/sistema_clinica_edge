@@ -37,11 +37,17 @@ except Exception:  # pragma: no cover - usado apenas se a dependência não esti
     xlrd = None
 
 try:
+    from .pgr_sections import PGR_CONTEXT_FIELDS
     from .word_generator import (
         NIVEL_RISCO_COLORS,
         POSSIBILIDADE_COLORS,
         SEVERIDADE_COLORS,
         TIPO_RISCO_COLORS,
+        _fill_pcmso_exam_row,
+        _fill_pcmso_risk_rows,
+        _fill_pgr_risk_rows,
+        _has_pcmso_psychosocial_risk,
+        _set_labeled_row_value,
         generate_action_plan_docx,
         generate_complete_pgr_docx,
         generate_complete_pcmso_docx,
@@ -56,11 +62,17 @@ try:
         save_docx_with_default_font,
     )
 except ImportError:  # permite executar este arquivo diretamente em desenvolvimento
+    from pgr_sections import PGR_CONTEXT_FIELDS
     from word_generator import (
         NIVEL_RISCO_COLORS,
         POSSIBILIDADE_COLORS,
         SEVERIDADE_COLORS,
         TIPO_RISCO_COLORS,
+        _fill_pcmso_exam_row,
+        _fill_pcmso_risk_rows,
+        _fill_pgr_risk_rows,
+        _has_pcmso_psychosocial_risk,
+        _set_labeled_row_value,
         generate_action_plan_docx,
         generate_complete_pgr_docx,
         generate_complete_pcmso_docx,
@@ -85,6 +97,14 @@ LINK_PGR_AET_TEMPLATE = BASE_DIR / "modelos" / "link_pgr_para_aet.docx"
 LINK_AET_PSICOSSOCIAL_TEMPLATE = BASE_DIR / "modelos" / "link_aet_para_psicossocial.docx"
 OUTPUT_DIR = BASE_DIR / "outputs"
 INSTANCE_DIR = BASE_DIR / "instance"
+PGR_WORKPLACE_FIELDS = {
+    "paredes": "Paredes",
+    "pisos": "Piso",
+    "cobertura": "Cobertura ou forro",
+    "iluminacao": "Iluminação",
+    "ventilacao": "Ventilação",
+    "outros_ambiente": "Outras características",
+}
 
 
 def _database_uri() -> str:
@@ -2447,7 +2467,17 @@ def _generation_form_extras() -> dict[str, str]:
         "ajuste_psicossocial": "1" if ajuste else "",
         "data_da_revisao": _field("data_da_revisao") if ajuste else "",
         "data_revisao_ajuste": _field("data_da_revisao") if ajuste else "",
+        "pcmso_data_pgr": _field("pcmso_data_pgr"),
+        **_pgr_context_from_form(),
     }
+
+
+def _pgr_context_from_form() -> dict[str, str]:
+    return {name: _field(name) for name in PGR_CONTEXT_FIELDS}
+
+
+def _pgr_workplace_from_form(sector_id: str) -> dict[str, str]:
+    return {name: _field(f"pgr_ambiente_{name}_{sector_id}") for name in PGR_WORKPLACE_FIELDS}
 
 
 def _company_payload_from_form() -> dict[str, str]:
@@ -2506,7 +2536,10 @@ def _risk_ids_from_group_ids(group_ids: list[str]) -> list[str]:
 
 def _selected_sector_risk_groups() -> tuple[list[dict[str, Any]], list[str]]:
     selected_sector_ids = request.form.getlist("pgr_sector_ids")
+    risk_colors = _sync_risk_type_options()
     risks = {risk.id: risk.to_dict() for risk in Risk.query.all()}
+    for risk in risks.values():
+        risk["pgr_cor_tipo"] = risk_colors.get(_normalize_risk_type_name(risk["tipo_risco"]))
     sectors = {sector.id: sector.to_dict() for sector in Sector.query.all()}
     exams = {exam.id: exam.to_dict() for exam in Exam.query.all()}
 
@@ -2530,6 +2563,8 @@ def _selected_sector_risk_groups() -> tuple[list[dict[str, Any]], list[str]]:
         if not selected_risks:
             errors.append(f"Selecione pelo menos um risco para o setor: {sector.get('setor', '')}.")
         else:
+            sector["ambiente_pgr"] = _pgr_workplace_from_form(sector_id)
+            sector["psicossocial_ausencia_confirmada"] = request.form.get(f"pgr_ausencia_psicossocial_{sector_id}") == "1"
             groups.append({"sector": sector, "risks": selected_risks, "exams": selected_exams})
 
     return groups, errors
@@ -3005,6 +3040,13 @@ def _gerar_form_state_from_request() -> dict[str, Any]:
         "selected_risk_ids_by_sector": risks_by_sector,
         "selected_risk_group_ids_by_sector": risk_groups_by_sector,
         "selected_exam_ids_by_sector": exams_by_sector,
+        "pcmso_data_pgr": _field("pcmso_data_pgr"),
+        "pgr_context": _pgr_context_from_form(),
+        "pgr_workplace_by_sector": {sector_id: _pgr_workplace_from_form(sector_id) for sector_id in sector_ids},
+        "pgr_psychosocial_absence_sector_ids": [
+            sector_id for sector_id in sector_ids
+            if request.form.get(f"pgr_ausencia_psicossocial_{sector_id}") == "1"
+        ],
         "aet": _aet_form_data_from_request(),
     }
 
@@ -3910,6 +3952,8 @@ def _gerar_context(form_state: dict[str, Any] | None = None) -> dict[str, Any]:
         "options": _current_form_options(),
         "today": today,
         "next_year": next_year,
+        "pgr_context_fields": PGR_CONTEXT_FIELDS,
+        "pgr_workplace_fields": PGR_WORKPLACE_FIELDS,
         "form_state": form_state or {},
     }
 
@@ -4456,19 +4500,10 @@ def _complementar_cell_set_if_possible(row, idx: int, value: Any, size: int = 8,
 
 
 def _complementar_fill_pgr_risk_block(block_rows, risk: dict[str, Any]) -> None:
-    if len(block_rows) < 11:
-        return
-    _complementar_cell_set_if_possible(block_rows[0], 3, risk.get("tipo_risco", ""), size=8, bold=True, align="center")
-    _complementar_cell_set_if_possible(block_rows[1], 3, risk.get("descricao_agente", ""), size=8)
-    _complementar_cell_set_if_possible(block_rows[2], 3, risk.get("possiveis_lesoes", ""), size=8)
-    _complementar_cell_set_if_possible(block_rows[3], 3, risk.get("fontes_circunstancias", "Durante o processo de trabalho."), size=8)
-    _complementar_cell_set_if_possible(block_rows[5], 3, risk.get("epis", ""), size=8)
-    _complementar_cell_set_if_possible(block_rows[6], 3, risk.get("epcs", ""), size=8)
-    _complementar_cell_set_if_possible(block_rows[7], 3, "Monitoramento do risco", size=8)
-    _complementar_cell_set_if_possible(block_rows[9], 1, risk.get("grau_severidade", ""), size=8, align="center")
-    _complementar_cell_set_if_possible(block_rows[9], 3, risk.get("grau_possibilidade", ""), size=8, align="center")
-    _complementar_cell_set_if_possible(block_rows[9], 5, risk.get("grau_nivel_risco", ""), size=8, align="center")
-    _complementar_cell_set_if_possible(block_rows[10], 3, "ACEITÁVEL", size=8, align="center")
+    _fill_pgr_risk_rows(block_rows, risk)
+    for row in block_rows:
+        if _complementar_pgr_row_label(row) == "CLASSIFICACAO":
+            _set_labeled_row_value(row, risk.get("classificacao") or "Não informada.")
 
 
 def _complementar_fill_ltcat_risk_block(block_rows, risk: dict[str, Any]) -> None:
@@ -4514,11 +4549,9 @@ def _complementar_last_block_template(table, expected_rows: int) -> list[Any] | 
     for i, row in enumerate(rows_xml[:insert_idx]):
         if "PERIGO/FATOR DE RISCO" in _complementar_norm(_complementar_xml_text(row)):
             starts.append(i)
-    for start in reversed(starts):
-        if start + expected_rows <= insert_idx:
+    for start, end in reversed(list(zip(starts, starts[1:] + [insert_idx]))):
+        if start + expected_rows <= end:
             return [copy.deepcopy(row) for row in rows_xml[start:start + expected_rows]]
-    if len(rows_xml) >= expected_rows:
-        return [copy.deepcopy(row) for row in rows_xml[:expected_rows]]
     return None
 
 
@@ -4546,7 +4579,7 @@ def _complementar_fill_first_existing_risk_block(table, risk: dict[str, Any], ki
             if kind == "ltcat":
                 _complementar_fill_ltcat_risk_block(wrapped_rows, risk)
             else:
-                _complementar_fill_pgr_risk_block(wrapped_rows, risk)
+                _complementar_fill_pgr_risk_block([row._tr for row in wrapped_rows], risk)
             return True
     return False
 
@@ -4574,7 +4607,7 @@ def _complementar_append_risk_blocks_to_table(table, group: dict[str, Any], kind
         if kind == "ltcat":
             _complementar_fill_ltcat_risk_block(inserted_rows, risk)
         else:
-            _complementar_fill_pgr_risk_block(inserted_rows, risk)
+            _complementar_fill_pgr_risk_block([row._tr for row in inserted_rows], risk)
         appended += 1
     _complementar_style_table(table, font_size=7 if kind == "ltcat" else 8)
     return appended
@@ -4588,32 +4621,64 @@ def _complementar_sector_tables(doc: Document, kind: str) -> list[Any]:
     return [table for table in tables if len(table.rows) >= 6]
 
 
+def _complementar_pgr_row_label(row) -> str:
+    cells = row.findall(qn("w:tc"))
+    return _complementar_norm(_complementar_xml_text(cells[0])) if cells else ""
+
+
 def _complementar_append_pgr_inventory(doc: Document, groups: list[dict[str, Any]]) -> int:
     tables = _complementar_sector_tables(doc, "pgr")
     if not tables:
         return 0
+    absence_label = "NENHUM FATOR DE RISCO PSICOSSOCIAL"
+    footer_labels = ("CONTROLES EXISTENTES", "MONITORAMENTO DA SAUDE", absence_label)
     appended = 0
-    last_xml = tables[-1]._tbl
     for group in groups:
-        target = next((table for table in tables if _complementar_table_matches_sector(table, group.get("setor", ""))), None)
-        if target is None:
-            target_xml = copy.deepcopy(tables[0]._tbl)
-            _complementar_insert_after(last_xml, target_xml)
-            target = next(table for table in doc.tables if table._tbl is target_xml)
+        risks = group.get("risks") or []
+        if not risks:
+            continue
+        sector_name = _complementar_norm(group.get("setor"))
+        target = next((table for table in tables if _complementar_norm(table.cell(0, 0).text) == sector_name), None)
+        is_new_sector = target is None
+        table_xml = copy.deepcopy(tables[0]._tbl) if is_new_sector else target._tbl
+        rows = table_xml.findall(qn("w:tr"))
+        labels = [_complementar_pgr_row_label(row) for row in rows]
+        footer_index = next((index for index, label in enumerate(labels) if label.startswith(footer_labels)), len(rows))
+        risk_starts = [index for index, label in enumerate(labels[:footer_index]) if label == "PERIGO/FATOR DE RISCO"]
+        if not risk_starts:
+            continue
+        template_rows = rows[risk_starts[-1]:footer_index]
+        if len(template_rows) not in (10, 11, 14):
+            continue
+
+        if is_new_sector:
+            for row in rows[risk_starts[0]:footer_index]:
+                table_xml.remove(row)
+            _complementar_insert_after(tables[-1]._tbl, table_xml)
+            target = next(table for table in doc.tables if table._tbl is table_xml)
             _complementar_fill_sector_header(target, group)
-            if group.get("risks"):
-                first, rest = group["risks"][0], group["risks"][1:]
-                if _complementar_fill_first_existing_risk_block(target, first, "pgr"):
-                    appended += 1
-                    target_group = dict(group)
-                    target_group["risks"] = rest
-                    appended += _complementar_append_risk_blocks_to_table(target, target_group, "pgr")
-                else:
-                    appended += _complementar_append_risk_blocks_to_table(target, group, "pgr")
-            last_xml = target_xml
             tables.append(target)
-        else:
-            appended += _complementar_append_risk_blocks_to_table(target, group, "pgr")
+
+        index = table_xml.index(rows[footer_index]) if footer_index < len(rows) else len(table_xml)
+        for risk in risks:
+            block = [copy.deepcopy(row) for row in template_rows]
+            _complementar_fill_pgr_risk_block(block, risk)
+            for row in block:
+                table_xml.insert(index, row)
+                index += 1
+            appended += 1
+
+        absence_rows = [row for row in rows[footer_index:] if _complementar_pgr_row_label(row).startswith(absence_label)]
+        for row in absence_rows:
+            table_xml.remove(row)
+        if absence_rows and not is_new_sector:
+            has_psychosocial = any("PSICOSSOCIA" in _complementar_norm(risk.get("tipo_risco")) for risk in risks)
+            has_psychosocial |= any(
+                "PSICOSSOCIA" in _complementar_norm(_complementar_xml_text(rows[start].findall(qn("w:tc"))[-1]))
+                for start in risk_starts
+            )
+            if not has_psychosocial:
+                table_xml.append(absence_rows[0])
     return appended
 
 
@@ -4690,7 +4755,83 @@ def _complementar_pcmso_risk_tables(doc: Document) -> list[Any]:
     return _complementar_find_tables(doc, ["ESPECIFICAÇÃO DOS PERIGOS/FATORES DE RISCO", "PERIGO/FATOR DE RISCO"])
 
 
+def _complementar_pcmso_joined_tables(doc: Document) -> list[Any]:
+    tables = _complementar_find_tables(doc, ["ESPECIFICAÇÃO DOS PERIGOS/FATORES DE RISCO", "EXAMES RECOMENDADOS"])
+    return [
+        table for table in tables
+        if any(_complementar_pgr_row_label(row._tr) == "EXAMES RECOMENDADOS" for row in table.rows)
+    ]
+
+
+def _complementar_append_pcmso_joined_inventory(doc: Document, tables: list[Any], groups: list[dict[str, Any]]) -> int:
+    absence_text = "NENHUM FATOR DE RISCO PSICOSSOCIAL FOI IDENTIFICADO PARA O GES"
+    appended = 0
+    for group in groups:
+        risks = group.get("risks") or []
+        if not risks:
+            continue
+        sector_name = _complementar_norm(group.get("setor"))
+        table = next((item for item in tables if _complementar_norm(item.rows[0].cells[0].text) == sector_name), None)
+        is_new_sector = table is None
+        table_xml = copy.deepcopy(tables[0]._tbl) if is_new_sector else table._tbl
+        rows = table_xml.findall(qn("w:tr"))
+        labels = [_complementar_pgr_row_label(row) for row in rows]
+        exams_index = labels.index("EXAMES RECOMENDADOS")
+        risk_starts = [i for i, label in enumerate(labels[:exams_index]) if label == "PERIGO/FATOR DE RISCO"]
+        if not risk_starts:
+            continue
+        absence_rows = [
+            row for row, label in zip(rows[:exams_index], labels)
+            if label.startswith("NENHUM FATOR DE RISCO PSICOSSOCIAL")
+        ]
+        last_risk = risk_starts[-1]
+        risk_template = rows[last_risk:last_risk + 4]
+        if (
+            len(risk_template) != 4
+            or last_risk + 4 > exams_index
+            or not labels[last_risk + 1].startswith("DESCRICAO DO AGENTE")
+            or not labels[last_risk + 2].startswith("POSSIVEIS LESOES")
+            or not labels[last_risk + 3].startswith("FONTES")
+        ):
+            continue
+
+        exams_heading = rows[exams_index]
+        if is_new_sector:
+            for row in rows[risk_starts[0]:exams_index] + rows[exams_index + 2:]:
+                table_xml.remove(row)
+            _complementar_insert_after(tables[-1]._tbl, table_xml)
+            table = next(item for item in doc.tables if item._tbl is table_xml)
+            _complementar_fill_sector_header(table, group)
+            tables.append(table)
+        else:
+            for row in absence_rows:
+                table_xml.remove(row)
+
+        for risk in risks:
+            block = [copy.deepcopy(row) for row in risk_template]
+            _fill_pcmso_risk_rows(block, risk)
+            for row in block:
+                exams_heading.addprevious(row)
+            appended += 1
+
+        has_psychosocial = _has_pcmso_psychosocial_risk(risks)
+        if not is_new_sector and not has_psychosocial:
+            has_psychosocial = any(
+                "PSICOSSOCIA" in _complementar_norm(_complementar_xml_text(rows[i].findall(qn("w:tc"))[-1]))
+                for i in risk_starts
+            )
+        if not has_psychosocial:
+            absence = absence_rows[0] if absence_rows else copy.deepcopy(exams_heading)
+            _set_labeled_row_value(absence, absence_text)
+            exams_heading.addprevious(absence)
+    return appended
+
+
 def _complementar_append_pcmso_risk_tables(doc: Document, groups: list[dict[str, Any]]) -> int:
+    joined_tables = _complementar_pcmso_joined_tables(doc)
+    if joined_tables:
+        return _complementar_append_pcmso_joined_inventory(doc, joined_tables, groups)
+
     templates = _complementar_pcmso_risk_tables(doc)
     if not templates:
         return 0
@@ -4709,7 +4850,26 @@ def _complementar_append_pcmso_risk_tables(doc: Document, groups: list[dict[str,
     return appended
 
 
-def _complementar_append_pcmso_exam_rows(doc: Document, exams: list[dict[str, Any]]) -> int:
+def _complementar_append_pcmso_exam_rows(doc: Document, exams: list[dict[str, Any]], groups: list[dict[str, Any]]) -> int:
+    joined_tables = _complementar_pcmso_joined_tables(doc)
+    if joined_tables:
+        tables_by_sector = {_complementar_norm(table.rows[0].cells[0].text): table for table in joined_tables}
+        appended = 0
+        for group in groups:
+            table = tables_by_sector.get(_complementar_norm(group.get("setor")))
+            if table is None:
+                continue
+            rows = table._tbl.findall(qn("w:tr"))
+            exams_index = next(i for i, row in enumerate(rows) if _complementar_pgr_row_label(row) == "EXAMES RECOMENDADOS")
+            if exams_index + 1 >= len(rows) or len(rows[-1].findall(qn("w:tc"))) < 7:
+                continue
+            for exam in group.get("exams", []):
+                row = copy.deepcopy(rows[-1])
+                _fill_pcmso_exam_row(row, exam)
+                table._tbl.append(row)
+                appended += 1
+        return appended
+
     table = _complementar_find_table(doc, ["EXAMES", "ADMISSIONAL", "DEMISSIONAL"])
     if table is None:
         table = _complementar_find_table(doc, ["EXAMES RECOMENDADOS"])
@@ -4737,7 +4897,10 @@ def _complementar_append_pcmso_exam_rows(doc: Document, exams: list[dict[str, An
 
 
 def _complementar_append_ltcat_inventory(doc: Document, groups: list[dict[str, Any]]) -> int:
-    tables = _complementar_sector_tables(doc, "ltcat")
+    tables = [
+        table for table in _complementar_sector_tables(doc, "ltcat")
+        if _complementar_last_block_template(table, 20)
+    ]
     if not tables:
         return 0
     appended = 0
@@ -4814,14 +4977,19 @@ def _complementar_process_docx(kind: str, input_path: Path, output_path: Path, g
             stats["fallback"] = 1
     elif kind == "pcmso":
         stats["pcmso_riscos"] = _complementar_append_pcmso_risk_tables(doc, groups)
-        stats["pcmso_exames"] = _complementar_append_pcmso_exam_rows(doc, exams)
+        stats["pcmso_exames"] = _complementar_append_pcmso_exam_rows(doc, exams, groups)
         if not stats["pcmso_riscos"] and not stats["pcmso_exames"]:
             _complementar_append_fallback_section(doc, kind, groups, exams, input_path.name)
             stats["fallback"] = 1
     elif kind == "ltcat":
-        stats["ltcat_riscos"] = _complementar_append_ltcat_inventory(doc, groups)
-        if not stats["ltcat_riscos"]:
-            _complementar_append_fallback_section(doc, kind, groups, exams, input_path.name)
+        environmental_groups = []
+        for group in groups:
+            risks = [risk for risk in group.get("risks", []) if _is_ltcat_environmental_type(risk.get("tipo_risco", ""))]
+            if risks:
+                environmental_groups.append({**group, "risks": risks})
+        stats["ltcat_riscos"] = _complementar_append_ltcat_inventory(doc, environmental_groups)
+        if environmental_groups and not stats["ltcat_riscos"]:
+            _complementar_append_fallback_section(doc, kind, environmental_groups, [], input_path.name)
             stats["fallback"] = 1
     else:
         raise ValueError("Tipo de laudo inválido.")
@@ -5383,6 +5551,7 @@ def _selected_sector_ltcat_groups() -> tuple[list[dict[str, Any]], list[str]]:
         sector = sectors.get(sector_id)
         if not sector:
             continue
+        sector["ambiente_pgr"] = _pgr_workplace_from_form(sector_id)
         # A LTCAT volta a ser automática: todos os riscos ambientais
         # selecionados no bloco "Riscos por setor" entram no laudo.
         # Tipos não ambientais são ignorados, e setor sem risco ambiental
@@ -5498,7 +5667,8 @@ def generate_company_zip_package():
             ltcat_path = tmpdir / "LTCAT_COMPLETO.docx"
             aet_path = tmpdir / "AET_COMPLETA.docx"
             generate_complete_pgr_docx(groups, pgr_path, empresa, cnpj, data_atual, data_final, company)
-            generate_complete_pcmso_docx(groups, pcmso_path, empresa, cnpj, data_atual, data_final, company)
+            pcmso_company = {**company, "pcmso_data_pgr": company.get("pcmso_data_pgr") or company.get("data_criacao_laudo", "")}
+            generate_complete_pcmso_docx(groups, pcmso_path, empresa, cnpj, data_atual, data_final, pcmso_company)
             generate_complete_ltcat_docx(ltcat_groups, ltcat_path, empresa, cnpj, data_atual, data_final, company)
             generate_aet_docx(groups, aet_path, empresa, cnpj, data_atual, data_final, company)
             with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:

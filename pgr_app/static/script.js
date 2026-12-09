@@ -709,6 +709,22 @@ function clearGenerationSelections() {
   });
 }
 
+function loadPgrContext(state) {
+  const context = state.pgr_context || {};
+  const workplaces = state.pgr_workplace_by_sector || {};
+  const confirmed = new Set(state.pgr_psychosocial_absence_sector_ids || []);
+  document.querySelectorAll('[data-pgr-context]').forEach((field) => {
+    field.value = context[field.dataset.pgrContext] || '';
+  });
+  document.querySelectorAll('[data-pgr-workplace]').forEach((field) => {
+    const sectorId = field.closest('[data-sector]').dataset.sector;
+    field.value = workplaces[sectorId]?.[field.dataset.pgrWorkplace] || '';
+  });
+  document.querySelectorAll('[data-pgr-psychosocial-absence]').forEach((field) => {
+    field.checked = confirmed.has(field.closest('[data-sector]').dataset.sector);
+  });
+}
+
 function loadReportProfile(profileId) {
   const profile = reportProfilesById[profileId];
   if (!profile) return;
@@ -717,6 +733,7 @@ function loadReportProfile(profileId) {
   if (companySelect) companySelect.value = profile.company_id || state.company_id || '';
   const dataCriacao = document.getElementById('dataCriacaoLaudo');
   if (dataCriacao) dataCriacao.value = state.data_criacao_laudo || profile.data_criacao_laudo || '';
+  setFieldValueByName('pcmso_data_pgr', state.pcmso_data_pgr || '');
   const ajuste = document.getElementById('ajustePsicossocial');
   if (ajuste) ajuste.checked = (state.ajuste_psicossocial || profile.ajuste_psicossocial) === '1';
   const dataRevisao = document.getElementById('dataDaRevisao');
@@ -729,6 +746,7 @@ function loadReportProfile(profileId) {
   Object.entries(state.selected_risk_ids_by_sector || {}).forEach(([sectorId, riskIds]) => setCheckboxesByName(`sector_risk_ids_${sectorId}`, riskIds));
   Object.entries(state.selected_risk_group_ids_by_sector || {}).forEach(([sectorId, groupIds]) => setCheckboxesByName(`sector_risk_group_ids_${sectorId}`, groupIds));
   Object.entries(state.selected_exam_ids_by_sector || {}).forEach(([sectorId, examIds]) => setCheckboxesByName(`sector_exam_ids_${sectorId}`, examIds));
+  loadPgrContext(state);
   loadAetState(state);
 
   filterProfileOptions();
@@ -740,7 +758,13 @@ function loadReportProfile(profileId) {
 }
 
 const companySelectForProfiles = document.getElementById('companySelect');
-if (companySelectForProfiles) companySelectForProfiles.addEventListener('change', filterProfileOptions);
+if (companySelectForProfiles) {
+  companySelectForProfiles.addEventListener('change', () => {
+    filterProfileOptions();
+    loadPgrContext({});
+    setFieldValueByName('pcmso_data_pgr', '');
+  });
+}
 const loadProfileBtn = document.getElementById('loadProfileBtn');
 if (loadProfileBtn) {
   loadProfileBtn.addEventListener('click', () => {

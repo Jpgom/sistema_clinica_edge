@@ -13,7 +13,8 @@
 
 <form method="post" class="panel form-card compact-form">
   <div class="grid-form">
-    <label class="span-2"><span>Empresa</span><input name="nome" required value="{{ company.nome or company.empresa or '' }}"></label>
+    <label><span>Razão social</span><input name="nome" required value="{{ company.nome or company.empresa or '' }}"></label>
+    <label><span>Nome fantasia</span><input name="nome_fantasia" value="{{ company.nome_fantasia or '' }}" placeholder="Opcional"></label>
     <label><span>CNPJ</span><input name="cnpj" required value="{{ company.cnpj or '' }}"></label>
     <label><span>Funcionários</span><input name="funcionarios" value="{{ company.funcionarios or '' }}" placeholder="Se vazio, pode ser calculado pelos cargos selecionados"></label>
     <label><span>Data atual / início da vigência</span><input name="data_atual" value="{{ company.data_atual or '' }}" placeholder="Ex.: 06/2026 ou 01/06/2026"></label>

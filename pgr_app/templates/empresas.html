@@ -17,15 +17,16 @@
       <h2>Empresas cadastradas</h2>
       <p>Use uma empresa cadastrada na tela Gerar laudos.</p>
     </div>
-    <input class="search" id="companySearch" placeholder="Buscar empresa ou CNPJ...">
+    <input class="search" id="companySearch" placeholder="Buscar nome ou CNPJ">
   </div>
 
   {% if companies %}
     <div class="compact-list" id="companyList">
       {% for company in companies %}
-        <article class="compact-row" data-search="{{ (company.nome ~ ' ' ~ company.cnpj ~ ' ' ~ company.cnae1 ~ ' ' ~ company.endereco)|lower }}">
+        <article class="compact-row" data-search="{{ (company.nome ~ ' ' ~ company.nome_fantasia ~ ' ' ~ company.cnpj ~ ' ' ~ company.cnae1 ~ ' ' ~ company.endereco)|lower }}">
           <div>
             <strong>{{ company.nome }}</strong>
+            {% if company.nome_fantasia %}<span>{{ company.nome_fantasia }}</span>{% endif %}
             <span>{{ company.cnpj }}{% if company.cnae1 %} · CNAE {{ company.cnae1 }}{% endif %}</span>
           </div>
           <div class="row-actions">

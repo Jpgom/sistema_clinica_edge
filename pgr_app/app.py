@@ -359,6 +359,7 @@ class Company(db.Model):
 
     id = db.Column(db.String(32), primary_key=True, default=lambda: uuid.uuid4().hex)
     nome = db.Column(Text, nullable=False)
+    nome_fantasia = db.Column(Text, default="")
     cnpj = db.Column(Text, nullable=False)
     endereco = db.Column(Text, default="")
     bairro_cidade = db.Column(Text, default="")
@@ -383,6 +384,7 @@ class Company(db.Model):
             "id": self.id,
             "nome": self.nome,
             "empresa": self.nome,
+            "nome_fantasia": self.nome_fantasia or "",
             "cnpj": self.cnpj,
             "endereco": self.endereco or "",
             "bairro_cidade": self.bairro_cidade or "",
@@ -937,7 +939,7 @@ def _ensure_schema_columns() -> None:
     add_column("risks", "ltcat_periodicidade_jornada TEXT")
     # Evolução segura do banco para o cadastro completo de empresas.
     for col in [
-        "nome TEXT", "cnpj TEXT", "endereco TEXT", "bairro_cidade TEXT",
+        "nome TEXT", "nome_fantasia TEXT", "cnpj TEXT", "endereco TEXT", "bairro_cidade TEXT",
         "cep TEXT", "cnae1 TEXT", "descricao1 TEXT", "grau1 TEXT",
         "cnae2 TEXT", "descricao2 TEXT", "grau2 TEXT", "funcionarios TEXT",
         "data_atual TEXT", "data_final TEXT", "email TEXT", "fone TEXT",
@@ -947,6 +949,31 @@ def _ensure_schema_columns() -> None:
     alter_company_columns_to_text()
     alter_risk_columns_to_text()
     db.session.commit()
+
+
+def _migrate_company_trade_names() -> None:
+    # NULL identifica cadastro anterior à coluna. O campo limpo na edição fica vazio.
+    profiles = (
+        db.session.query(ReportProfile.company_id, ReportProfile.state)
+        .join(Company, Company.id == ReportProfile.company_id)
+        .filter(Company.nome_fantasia.is_(None))
+        .order_by(ReportProfile.updated_at.desc(), ReportProfile.id.desc())
+    )
+    trade_names = {}
+    for company_id, state in profiles:
+        context = state.get("pgr_context") if isinstance(state, dict) else None
+        if not isinstance(context, dict):
+            continue
+        name = context.get("pgr_nome_fantasia")
+        if isinstance(name, str) and name.strip():
+            trade_names.setdefault(company_id, name.strip())
+
+    for company_id, name in trade_names.items():
+        Company.query.filter_by(id=company_id, nome_fantasia=None).update(
+            {Company.nome_fantasia: name}, synchronize_session=False
+        )
+    if trade_names:
+        db.session.commit()
 
 
 def _ensure_standard_complementary_exams() -> None:
@@ -1045,6 +1072,7 @@ def _create_temp_import_group(company: Company, template: ImportedLaudoTemplate)
 def init_database() -> None:
     db.create_all()
     _ensure_schema_columns()
+    _migrate_company_trade_names()
     _ensure_default_risk_types()
     _migrate_json_files_if_needed()
     _ensure_standard_complementary_exams()
@@ -1160,7 +1188,7 @@ def _sector_from_dict(data: dict[str, Any], sector: Sector | None = None) -> Sec
 
 
 def _form_to_company(existing_id: str | None = None) -> dict[str, Any]:
-    return {
+    data = {
         "id": existing_id or uuid.uuid4().hex,
         "nome": _field("nome") or _field("empresa"),
         "empresa": _field("nome") or _field("empresa"),
@@ -1181,11 +1209,16 @@ def _form_to_company(existing_id: str | None = None) -> dict[str, Any]:
         "fone": _field("fone"),
         "data_avaliacao": _field("data_avaliacao"),
     }
+    if "nome_fantasia" in request.form:
+        data["nome_fantasia"] = _field("nome_fantasia")
+    return data
 
 
 def _company_from_dict(data: dict[str, Any], company: Company | None = None) -> Company:
     company = company or Company(id=data["id"])
     company.nome = data.get("nome") or data.get("empresa", "")
+    if "nome_fantasia" in data:
+        company.nome_fantasia = data["nome_fantasia"]
     company.cnpj = data.get("cnpj", "")
     company.endereco = data.get("endereco", "")
     company.bairro_cidade = data.get("bairro_cidade", "")

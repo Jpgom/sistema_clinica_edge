@@ -5,7 +5,6 @@ import unicodedata
 
 
 PGR_CONTEXT_FIELDS = {
-    "pgr_nome_fantasia": "Nome fantasia",
     "pgr_controles_verificados": "Controles verificados e evidências",
     "pgr_avaliacao_psicossocial": "Avaliação dos fatores psicossociais",
     "pgr_avaliacao_ergonomica": "Avaliação ergonômica",

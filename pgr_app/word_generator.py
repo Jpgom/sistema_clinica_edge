@@ -1638,6 +1638,7 @@ def _company_dict_for_docs(empresa: str, cnpj: str, data_atual: str, data_final:
     data_criacao = pick("data_criacao_laudo", "datacriacaolaudo", "data_avaliacao")
     return {
         "empresa": str(empresa or pick("empresa", "nome")).strip(),
+        "nome_fantasia": pick("nome_fantasia") if "nome_fantasia" in extra else pick("pgr_nome_fantasia"),
         "cnpj": str(cnpj or pick("cnpj")).strip(),
         "data_atual": str(data_atual or pick("data_atual")).strip(),
         "data_final": str(data_final or pick("data_final")).strip(),
@@ -2062,7 +2063,6 @@ def generate_complete_pcmso_docx(
     data_criacao = company.get("data_criacao_laudo") or company.get("data_avaliacao") or data_atual
     extra = company_extra or {}
     replacements.update({
-        "{{NOME FANTASIA}}": extra.get("nome_fantasia") or extra.get("pgr_nome_fantasia") or "Não informado.",
         "{{PCMSO_MES_CRIACAO}}": _doc_month_year_text(data_criacao) or data_criacao,
         "{{DATA_CRIACAO_PCMSO}}": data_criacao,
         "{{PCMSO_DATA_PGR}}": extra.get("pcmso_data_pgr") or "Não informada.",
@@ -2252,7 +2252,6 @@ def generate_complete_ltcat_docx(
     )
     replacements = {
         **_company_replacements(company),
-        "{{NOME FANTASIA}}": _risk_text_value(extra, "pgr_nome_fantasia", "nome_fantasia", default="Não informado."),
         "{{LTCAT_MES_EMISSAO}}": _doc_month_year_text(data_emissao),
         "{{LTCAT_EMISSAO}}": data_emissao,
         "{{LTCAT_PERIODO}}": _vigencia_text(data_atual, data_final),
@@ -3219,6 +3218,7 @@ def _company_replacements(company: Mapping[str, str]) -> dict[str, str]:
     return {
         "{{EMPRESA}}": company.get("empresa", ""),
         "{{empresa}}": company.get("empresa", ""),
+        "{{NOME FANTASIA}}": company.get("nome_fantasia") or "Não informado.",
         "{{CNPJ}}": company.get("cnpj", ""),
         "{{DATAATUAL}}": data_atual,
         "{{DATAFINAL}}": data_final,
@@ -3489,7 +3489,6 @@ def generate_complete_pgr_docx(
     data = company_extra or {}
     replacements = _company_replacements(company)
     replacements.update({
-        "{{NOME FANTASIA}}": data.get("pgr_nome_fantasia") or "Não informado.",
         "{{ATIVIDADECNAE}}": company.get("descricao_atividade"),
         "{{ATIVIDADECNAE2}}": company.get("descricao_atividade_secundaria"),
         "{{GRAUCNAE}}": company.get("grau_risco"),

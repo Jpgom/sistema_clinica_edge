@@ -1,5 +1,5 @@
 /*!
-  Copyright 2013 Lovell Fuller and others.
+  SPDX-FileCopyrightText: 2013 Lovell Fuller and others
   SPDX-License-Identifier: Apache-2.0
 */
 
@@ -13,7 +13,7 @@ const defined = (val) => typeof val !== 'undefined' && val !== null;
  * Is this value an object?
  * @private
  */
-const object = (val) => typeof val === 'object';
+const object = (val) => typeof val === 'object' && val !== null;
 
 /**
  * Is this value a plain object?

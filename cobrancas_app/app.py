@@ -336,8 +336,9 @@ def recompute_competency_status(competency_id):
         conn.close(); return
     row = conn.execute(
         """SELECT SUM(CASE WHEN fixed_sent_at IS NOT NULL THEN 1 ELSE 0 END) fs,
-                  SUM(CASE WHEN complementary_sent_at IS NOT NULL THEN 1 ELSE 0 END) cs
-           FROM competency_companies WHERE competency_id=?""", (competency_id,)
+                  SUM(CASE WHEN complementary_sent_at IS NOT NULL AND c.bill_complementaries=1 THEN 1 ELSE 0 END) cs
+           FROM competency_companies cc JOIN companies c ON c.id=cc.company_id
+           WHERE cc.competency_id=?""", (competency_id,)
     ).fetchone()
     has_sent = int(row["fs"] or 0) + int(row["cs"] or 0) > 0
     control = bool(comp["control_stored_name"] or comp["processed_at"])
@@ -1224,7 +1225,7 @@ def safe_zip_members(zf):
     return members
 
 
-def _document_company_from_name(filename, companies):
+def _document_company_from_name(filename, companies, complementary_sources=None):
     """Identifica a empresa pelo CNPJ OU CPF cadastrado no campo principal.
 
     O identificador pode aparecer em qualquer parte do nome do arquivo, com ou sem
@@ -1233,6 +1234,21 @@ def _document_company_from_name(filename, companies):
     numeric_name = digits(Path(filename).stem)
     if not numeric_name:
         return None, "SEM CNPJ/CPF NO NOME"
+
+    # A origem complementar pode ser um CNPJ de filial/estabelecimento que
+    # nao possui cadastro proprio. Nessa situacao, o controle apura para a
+    # empresa-mae; o ZIP precisa usar a mesma regra para anexar o documento ao
+    # mesmo responsavel financeiro.
+    source_matches = []
+    for document, company in (complementary_sources or {}).items():
+        normalized = digits(document)
+        if normalized and normalized in numeric_name:
+            source_matches.append(company)
+    unique_sources = {c["id"]: c for c in source_matches}
+    if len(unique_sources) == 1:
+        return next(iter(unique_sources.values())), None
+    if len(unique_sources) > 1:
+        return None, "MAIS DE UM CNPJ DE ORIGEM IDENTIFICADO"
 
     cnpj_matches = []
     cpf_matches = []
@@ -1293,6 +1309,15 @@ def import_documents_zip(competency_id, billing_type, file_storage):
                 """SELECT c.* FROM competency_companies cc JOIN companies c ON c.id=cc.company_id
                    WHERE cc.competency_id=?""", (competency_id,)
             ).fetchall()
+            complementary_sources = {}
+            if billing_type == "COMPLEMENTARY":
+                unit_id = conn.execute("SELECT unit_id FROM competencies WHERE id=?", (competency_id,)).fetchone()[0]
+                for source in conn.execute(
+                    "SELECT document,mother_id FROM complementary_sources WHERE unit_id=?", (unit_id,)
+                ):
+                    mother = conn.execute("SELECT * FROM companies WHERE id=? AND unit_id=?", (source["mother_id"], unit_id)).fetchone()
+                    if mother:
+                        complementary_sources[digits(source["document"])] = mother
             run_id = conn.execute(
                 """INSERT INTO document_import_runs(competency_id,billing_type,zip_name,total_files,created_at)
                    VALUES(?,?,?,?,?)""",
@@ -1309,7 +1334,9 @@ def import_documents_zip(competency_id, billing_type, file_storage):
                 elif m.file_size == 0:
                     skipped += 1; reason = "ARQUIVO VAZIO"
                 else:
-                    company, reason = _document_company_from_name(name, companies)
+                    company, reason = _document_company_from_name(
+                        name, companies, complementary_sources if billing_type == "COMPLEMENTARY" else None
+                    )
                     if not company:
                         unmatched_count += 1
                         unmatched.append(f"{name} — {reason}")
@@ -1402,6 +1429,8 @@ def _build_individual_email(conn, competency_id, company_id, email_type):
     signature=setting_get("email_signature","EDGE Saúde Ocupacional")
     is_reminder = email_type.endswith("_REMINDER")
     billing = "FIXED" if email_type.startswith("FIXED") else "COMPLEMENTARY"
+    if billing == "COMPLEMENTARY" and not row["bill_complementaries"]:
+        return None
     if billing == "FIXED":
         amount = float(row["fixed_amount"] or 0)
         title = "MENSALIDADE"
@@ -1541,10 +1570,10 @@ def competency_operational_snapshot(competency_id, selected_filter="all", q=""):
     ).fetchone()
     totals = conn.execute(
         """SELECT COALESCE(SUM(fixed_amount),0) fixed_total,
-        COALESCE(SUM(complementary_amount),0) comp_total,
+        COALESCE(SUM(CASE WHEN c.bill_complementaries=1 THEN cc.complementary_amount ELSE 0 END),0) comp_total,
         COALESCE(SUM(CASE WHEN fixed_paid=1 THEN fixed_amount ELSE 0 END),0) fixed_paid_total,
-        COALESCE(SUM(CASE WHEN complementary_paid=1 THEN complementary_amount ELSE 0 END),0) comp_paid_total
-        FROM competency_companies WHERE competency_id=?""", (competency_id,)
+        COALESCE(SUM(CASE WHEN c.bill_complementaries=1 AND complementary_paid=1 THEN complementary_amount ELSE 0 END),0) comp_paid_total
+        FROM competency_companies cc JOIN companies c ON c.id=cc.company_id WHERE cc.competency_id=?""", (competency_id,)
     ).fetchone()
     # Pendências dos participantes usam os documentos/e-mail da responsável em
     # cada modalidade. O valor e a baixa de cada empresa continuam individuais.
@@ -1615,7 +1644,11 @@ def competency_operational_snapshot(competency_id, selected_filter="all", q=""):
     for row in rows:
         r=dict(row)
         fixed_email_ok=valid_email(r.get("fixed_email")); comp_email_ok=valid_email(r.get("comp_email")); is_active=bool(r.get("active")); fixed_docs=int(r.get("fixed_docs") or 0); comp_docs=int(r.get("comp_docs") or 0)
-        unpriced=int(r.get("group_unpriced_count",r.get("unpriced_count")) or 0); duplicate_count=int(r.get("duplicate_count") or 0); fixed_amount=float(r.get("fixed_amount") or 0); comp_amount=float(r.get("complementary_amount") or 0); bill_comp=bool(r.get("bill_complementaries"))
+        unpriced=int(r.get("group_unpriced_count",r.get("unpriced_count")) or 0); duplicate_count=int(r.get("duplicate_count") or 0); fixed_amount=float(r.get("fixed_amount") or 0); bill_comp=bool(r.get("bill_complementaries")); comp_amount=float(r.get("complementary_amount") or 0) if bill_comp else 0.0
+        if not bill_comp:
+            # Nunca exibir no financeiro um valor residual de uma empresa que
+            # esta configurada para pagar complementares no ato.
+            r["complementary_amount"] = 0.0
         blockers=[]; blocker_codes=set()
         if duplicate_count: counts["duplicates"] += 1
         if not is_active:
@@ -1751,22 +1784,25 @@ def dashboard():
         """SELECT u.*,
           (SELECT COUNT(*) FROM competencies x WHERE x.unit_id=u.id) competencies_count,
           (SELECT COUNT(*) FROM companies c WHERE c.unit_id=u.id AND c.active=1) companies_count,
-          (SELECT COALESCE(SUM(cc.fixed_amount+cc.complementary_amount),0) FROM competency_companies cc JOIN competencies x ON x.id=cc.competency_id WHERE x.unit_id=u.id) billed_total,
-          (SELECT COUNT(*) FROM competency_companies cc JOIN competencies x ON x.id=cc.competency_id WHERE x.unit_id=u.id AND (cc.fixed_sent_at IS NOT NULL AND cc.fixed_paid=0 OR cc.complementary_sent_at IS NOT NULL AND cc.complementary_amount>0 AND cc.complementary_paid=0)) awaiting_payment
+          (SELECT COALESCE(SUM(cc.fixed_amount+CASE WHEN c.bill_complementaries=1 THEN cc.complementary_amount ELSE 0 END),0)
+             FROM competency_companies cc JOIN competencies x ON x.id=cc.competency_id JOIN companies c ON c.id=cc.company_id WHERE x.unit_id=u.id) billed_total,
+          (SELECT COUNT(*) FROM competency_companies cc JOIN competencies x ON x.id=cc.competency_id JOIN companies c ON c.id=cc.company_id
+             WHERE x.unit_id=u.id AND (cc.fixed_sent_at IS NOT NULL AND cc.fixed_paid=0 OR c.bill_complementaries=1 AND cc.complementary_sent_at IS NOT NULL AND cc.complementary_amount>0 AND cc.complementary_paid=0)) awaiting_payment
           FROM units u WHERE u.active=1 ORDER BY u.name"""
     ).fetchall()
     recent = conn.execute(
         """SELECT cp.id,cp.month,cp.year,cp.status,u.name unit_name,
         (SELECT COUNT(*) FROM competency_companies cc WHERE cc.competency_id=cp.id) companies_count,
-        (SELECT COALESCE(SUM(fixed_amount+complementary_amount),0) FROM competency_companies cc WHERE cc.competency_id=cp.id) total
+        (SELECT COALESCE(SUM(cc.fixed_amount+CASE WHEN c.bill_complementaries=1 THEN cc.complementary_amount ELSE 0 END),0)
+           FROM competency_companies cc JOIN companies c ON c.id=cc.company_id WHERE cc.competency_id=cp.id) total
         FROM competencies cp JOIN units u ON u.id=cp.unit_id
         ORDER BY cp.year DESC,cp.month DESC,cp.id DESC LIMIT 6"""
     ).fetchall()
     global_totals=conn.execute("""SELECT
-        COALESCE(SUM(cc.fixed_amount+cc.complementary_amount),0) billed,
-        COALESCE(SUM(CASE WHEN cc.fixed_paid=1 THEN cc.fixed_amount ELSE 0 END)+SUM(CASE WHEN cc.complementary_paid=1 THEN cc.complementary_amount ELSE 0 END),0) paid,
-        COUNT(DISTINCT CASE WHEN (cc.fixed_sent_at IS NOT NULL AND cc.fixed_paid=0) OR (cc.complementary_sent_at IS NOT NULL AND cc.complementary_amount>0 AND cc.complementary_paid=0) THEN cc.company_id END) awaiting
-        FROM competency_companies cc JOIN competencies cp ON cp.id=cc.competency_id WHERE COALESCE(cp.status,'PREPARACAO')!='FECHADA'""").fetchone()
+        COALESCE(SUM(cc.fixed_amount+CASE WHEN c.bill_complementaries=1 THEN cc.complementary_amount ELSE 0 END),0) billed,
+        COALESCE(SUM(CASE WHEN cc.fixed_paid=1 THEN cc.fixed_amount ELSE 0 END)+SUM(CASE WHEN c.bill_complementaries=1 AND cc.complementary_paid=1 THEN cc.complementary_amount ELSE 0 END),0) paid,
+        COUNT(DISTINCT CASE WHEN (cc.fixed_sent_at IS NOT NULL AND cc.fixed_paid=0) OR (c.bill_complementaries=1 AND cc.complementary_sent_at IS NOT NULL AND cc.complementary_amount>0 AND cc.complementary_paid=0) THEN cc.company_id END) awaiting
+        FROM competency_companies cc JOIN competencies cp ON cp.id=cc.competency_id JOIN companies c ON c.id=cc.company_id WHERE COALESCE(cp.status,'PREPARACAO')!='FECHADA'""").fetchone()
     open_competencies=conn.execute("SELECT id FROM competencies WHERE COALESCE(status,'PREPARACAO')!='FECHADA' ORDER BY year DESC,month DESC LIMIT 24").fetchall()
     conn.close()
     operational_pending=0
@@ -1805,7 +1841,12 @@ def financial_overview():
                ORDER BY cp.year DESC,cp.month DESC,u.name,c.name"""
         ).fetchall(); conn.close()
         for rr in raw:
-            r=dict(rr); total=float(r.get("fixed_amount") or 0)+float(r.get("complementary_amount") or 0)
+            r=dict(rr)
+            if not r.get("bill_complementaries"):
+                r["complementary_amount"] = 0.0
+                r["complementary_paid"] = 0
+                r["complementary_sent_at"] = None
+            total=float(r.get("fixed_amount") or 0)+float(r.get("complementary_amount") or 0)
             paid=float(r.get("fixed_amount") or 0)*(1 if r.get("fixed_paid") else 0)+float(r.get("complementary_amount") or 0)*(1 if r.get("complementary_paid") else 0)
             waiting=(bool(r.get("fixed_sent_at")) and not r.get("fixed_paid")) or (bool(r.get("complementary_sent_at")) and float(r.get("complementary_amount") or 0)>0 and not r.get("complementary_paid"))
             if selected=="paid" and paid<=0: continue
@@ -1887,7 +1928,8 @@ def unit_dashboard(unit_id):
         """SELECT cp.*,
           (SELECT COUNT(*) FROM competency_companies cc WHERE cc.competency_id=cp.id) companies_count,
           (SELECT COALESCE(SUM(cc.fixed_amount),0) FROM competency_companies cc WHERE cc.competency_id=cp.id) fixed_total,
-          (SELECT COALESCE(SUM(cc.complementary_amount),0) FROM competency_companies cc WHERE cc.competency_id=cp.id) comp_total
+          (SELECT COALESCE(SUM(CASE WHEN c.bill_complementaries=1 THEN cc.complementary_amount ELSE 0 END),0)
+             FROM competency_companies cc JOIN companies c ON c.id=cc.company_id WHERE cc.competency_id=cp.id) comp_total
           FROM competencies cp WHERE cp.unit_id=? ORDER BY cp.year DESC,cp.month DESC""", (unit_id,)
     ).fetchall()
     company_count=conn.execute("SELECT COUNT(*) n FROM companies WHERE unit_id=? AND active=1",(unit_id,)).fetchone()["n"]
@@ -3502,7 +3544,8 @@ def payments(competency_id):
         if any(payment_is_sending(conn,competency_id,cid) for cid in company_ids):
             raise ValueError("A cobrança de uma empresa selecionada está sendo transmitida. Aguarde o envio concluir antes de alterar o pagamento.")
         if paid:
-            changed=conn.execute(f"UPDATE competency_companies SET {prefix}_paid=1,{prefix}_paid_at=?,updated_at=? WHERE competency_id=? AND company_id IN ({marks}) AND {prefix}_paid=0 AND {prefix}_amount>0",[stamp,stamp,competency_id,*company_ids]).rowcount
+            complementary_guard = " AND EXISTS (SELECT 1 FROM companies c WHERE c.id=company_id AND c.bill_complementaries=1)" if prefix == "complementary" else ""
+            changed=conn.execute(f"UPDATE competency_companies SET {prefix}_paid=1,{prefix}_paid_at=?,updated_at=? WHERE competency_id=? AND company_id IN ({marks}) AND {prefix}_paid=0 AND {prefix}_amount>0{complementary_guard}",[stamp,stamp,competency_id,*company_ids]).rowcount
         else:
             changed=conn.execute(f"UPDATE competency_companies SET {prefix}_paid=0,{prefix}_paid_at=NULL,updated_at=? WHERE competency_id=? AND company_id IN ({marks}) AND {prefix}_paid=1",[stamp,competency_id,*company_ids]).rowcount
         conn.commit();msg=f"{changed} cobrança(s) {'marcada(s) como paga(s)' if paid else 'reaberta(s)'}. Datas de pagamentos já registrados foram preservadas."
@@ -3554,6 +3597,10 @@ def update_competency_fixed_amounts(competency_id, company_id, billing_type="FIX
             cc = conn.execute("SELECT * FROM competency_companies WHERE competency_id=? AND company_id=?", (competency_id, cid)).fetchone()
             if not cc:
                 raise ValueError("Empresa não encontrada nesta competência.")
+            if billing_type == "COMPLEMENTARY":
+                company = conn.execute("SELECT bill_complementaries FROM companies WHERE id=?", (cid,)).fetchone()
+                if not company or not company["bill_complementaries"]:
+                    raise ValueError("Empresa configurada para pagar complementares no ato nao pode receber cobranca.")
             if cc[prefix+"_sent_at"] or cc[prefix+"_paid"]:
                 raise ValueError("Não é possível alterar uma cobrança já enviada ou paga. Reabra/corrija o lançamento antes do novo envio.")
             conn.execute(f"UPDATE competency_companies SET {prefix}_amount=?,{prefix}_amount_manual=1,{prefix}_value_pending=0,updated_at=? WHERE competency_id=? AND company_id=?",

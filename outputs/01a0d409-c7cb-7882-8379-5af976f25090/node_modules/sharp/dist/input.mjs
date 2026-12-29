@@ -1,5 +1,5 @@
 /*!
-  Copyright 2013 Lovell Fuller and others.
+  SPDX-FileCopyrightText: 2013 Lovell Fuller and others
   SPDX-License-Identifier: Apache-2.0
 */
 
@@ -94,7 +94,11 @@ function _createInputDescriptor (input, inputOptions, containerOptions) {
       // Join images together
       if (!this.options.joining) {
         this.options.joining = true;
-        this.options.join = input.map(i => this._createInputDescriptor(i));
+        // Apply input options to each image being joined
+        const joinOptions = is.object(inputOptions) ? _inputOptionsFromObject(inputOptions) : undefined;
+        this.options.join = input.map(i => is.plainObject(i)
+          ? this._createInputDescriptor({ ...joinOptions, ...i })
+          : this._createInputDescriptor(i, joinOptions));
       } else {
         throw new Error('Recursive join is unsupported');
       }
@@ -510,6 +514,9 @@ function _createInputDescriptor (input, inputOptions, containerOptions) {
           } else {
             throw is.invalidParameterError('join.valign', 'valid alignment', inputOptions.join.valign);
           }
+        }
+        if (inputDescriptor.joinAnimated && (inputDescriptor.joinAcross > 1 || inputDescriptor.joinShim > 0)) {
+          throw new Error('Expected neither join.across nor join.shim when join.animated is set');
         }
       } else {
         throw new Error('Expected input to be an array of images to join');

@@ -186,7 +186,10 @@ def build_payload(api, conn, competency_id, company_id, email_type, company_ids=
             # Preserva a consulta da prévia depois do envio/baixa; send_reason
             # continua exigindo cobranças pendentes para permitir novo envio.
             field = "fixed_amount" if ctx["billing"] == "FIXED" else "complementary_amount"
-            ids = [row["company_id"] for row in ctx["all_rows"] if row["active"] and float(row[field] or 0) > 0]
+            ids = [row["company_id"] for row in ctx["all_rows"]
+                   if row["active"]
+                   and (ctx["billing"] != "COMPLEMENTARY" or row["bill_complementaries"])
+                   and float(row[field] or 0) > 0]
     else:
         ids = sorted(set(int(cid) for cid in company_ids))
     if any(cid not in by_id for cid in ids):

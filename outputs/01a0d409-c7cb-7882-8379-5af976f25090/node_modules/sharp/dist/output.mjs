@@ -1,5 +1,5 @@
 /*!
-  Copyright 2013 Lovell Fuller and others.
+  SPDX-FileCopyrightText: 2013 Lovell Fuller and others
   SPDX-License-Identifier: Apache-2.0
 */
 
@@ -205,15 +205,15 @@ function toUint8Array () {
  *   .withDensity(96)
  *   .toBuffer();
  *
- * @param {number} density Number of pixels per inch (DPI).
+ * @param {number} density Number of pixels per inch (DPI), between 1 and 100000.
  * @returns {Sharp}
  * @throws {Error} Invalid parameters
  */
 function withDensity (density) {
-  if (is.number(density) && density > 0) {
+  if (is.number(density) && is.inRange(density, 1, 100000)) {
     this.options.withMetadataDensity = density;
   } else {
-    throw is.invalidParameterError('density', 'positive number', density);
+    throw is.invalidParameterError('density', 'number between 1 and 100000', density);
   }
   return this.keepExif();
 }
@@ -264,9 +264,12 @@ function keepExif () {
 function withExif (exif) {
   if (is.object(exif)) {
     for (const [ifd, entries] of Object.entries(exif)) {
+      if (!is.string(ifd) || !ifd.toLowerCase().startsWith('ifd')) {
+        throw is.invalidParameterError('exif', 'object with IFD-prefixed string keys', exif);
+      }
       if (is.object(entries)) {
         for (const [k, v] of Object.entries(entries)) {
-          if (is.string(v)) {
+          if (is.string(k) && is.string(v)) {
             this.options.withExif[`exif-${ifd.toLowerCase()}-${k}`] = v;
           } else {
             throw is.invalidParameterError(`${ifd}.${k}`, 'string', v);
@@ -348,7 +351,7 @@ function keepIccProfile () {
  *
  * @param {string} icc - Absolute filesystem path to output ICC profile or built-in profile name (srgb, p3, cmyk).
  * @param {Object} [options]
- * @param {number} [options.attach=true] Should the ICC profile be included in the output image metadata?
+ * @param {boolean} [options.attach=true] Should the ICC profile be included in the output image metadata?
  * @returns {Sharp}
  * @throws {Error} Invalid parameters
  */
@@ -520,7 +523,7 @@ function keepMetadata () {
  *
  * @param {Object} [options]
  * @param {number} [options.orientation] Used to update the EXIF `Orientation` tag, integer between 1 and 8.
- * @param {number} [options.density] Number of pixels per inch (DPI).
+ * @param {number} [options.density] Number of pixels per inch (DPI), between 1 and 100000.
  * @returns {Sharp}
  * @throws {Error} Invalid parameters
  */
@@ -536,10 +539,10 @@ function withMetadata (options) {
       }
     }
     if (is.defined(options.density)) {
-      if (is.number(options.density) && options.density > 0) {
+      if (is.number(options.density) && is.inRange(options.density, 1, 100000)) {
         this.options.withMetadataDensity = options.density;
       } else {
-        throw is.invalidParameterError('density', 'positive number', options.density);
+        throw is.invalidParameterError('density', 'number between 1 and 100000', options.density);
       }
     }
     if (is.defined(options.icc)) {
@@ -598,10 +601,10 @@ function toFormat (format, options) {
  * @param {string} [options.chromaSubsampling='4:2:0'] - set to '4:4:4' to prevent chroma subsampling otherwise defaults to '4:2:0' chroma subsampling
  * @param {boolean} [options.optimiseCoding=true] - optimise Huffman coding tables
  * @param {boolean} [options.optimizeCoding=true] - alternative spelling of optimiseCoding
- * @param {boolean} [options.mozjpeg=false] - use mozjpeg defaults, equivalent to `{ trellisQuantisation: true, overshootDeringing: true, optimiseScans: true, quantisationTable: 3 }`
- * @param {boolean} [options.trellisQuantisation=false] - apply trellis quantisation
+ * @param {boolean} [options.mozjpeg=false] - use mozjpeg defaults, equivalent to `{ trellisQuantisation: true, overshootDeringing: true, optimiseScans: true, progressive: true, quantisationTable: 3 }` (may increase processing time by about 75%)
+ * @param {boolean} [options.trellisQuantisation=false] - apply trellis quantisation (may increase processing time by about 45%)
  * @param {boolean} [options.overshootDeringing=false] - apply overshoot deringing
- * @param {boolean} [options.optimiseScans=false] - optimise progressive scans, forces progressive
+ * @param {boolean} [options.optimiseScans=false] - optimise progressive scans, forces progressive (may increase processing time by about 40%)
  * @param {boolean} [options.optimizeScans=false] - alternative spelling of optimiseScans
  * @param {number} [options.quantisationTable=0] - quantization table to use, integer 0-8
  * @param {number} [options.quantizationTable=0] - alternative spelling of quantisationTable
@@ -674,12 +677,12 @@ function jpeg (options) {
 /**
  * Use these PNG options for output image.
  *
- * By default, PNG output is full colour at 8 bits per pixel.
+ * By default, PNG output is full colour at 8 bits per channel.
  *
- * Indexed PNG input at 1, 2 or 4 bits per pixel is converted to 8 bits per pixel.
+ * Indexed PNG input is converted to 8 bits per channel.
  * Set `palette` to `true` for slower, indexed PNG output.
  *
- * For 16 bits per pixel output, convert to `rgb16` via
+ * For 16 bits per channel output, convert to `rgb16` via
  * {@link /api-colour/#tocolourspace toColourspace}.
  *
  * @example
@@ -695,7 +698,7 @@ function jpeg (options) {
  *   .toBuffer();
  *
  * @example
- * // Output 16 bits per pixel RGB(A)
+ * // Output 16 bits per channel RGB(A)
  * const data = await sharp(input)
  *  .toColourspace('rgb16')
  *  .png()
@@ -1250,7 +1253,7 @@ function avif (options) {
  * @param {number} [options.effort=4] - CPU effort, between 0 (fastest) and 9 (slowest)
  * @param {string} [options.chromaSubsampling='4:4:4'] - set to '4:2:0' to use chroma subsampling
  * @param {number} [options.bitdepth=8] - set bitdepth to 8, 10 or 12 bit
- * @param {string} [options.tune='auto'] - tune output for a quality metric, one of 'auto' (default), 'iq', 'psnr' or 'ssim'
+ * @param {string} [options.tune='auto'] - tune output for a quality metric, one of 'auto' (av1 default), 'iq' (av1 only), 'psnr' or 'ssim' (hevc default)
  * @returns {Sharp}
  * @throws {Error} Invalid options
  */
@@ -1258,6 +1261,9 @@ function heif (options) {
   if (is.object(options)) {
     if (is.string(options.compression) && is.inArray(options.compression, ['av1', 'hevc'])) {
       this.options.heifCompression = options.compression;
+      if (options.compression === 'hevc' && this.options.heifTune === 'auto') {
+        this.options.heifTune = 'ssim';
+      }
     } else {
       throw is.invalidParameterError('compression', 'one of: av1, hevc', options.compression);
     }
@@ -1297,14 +1303,24 @@ function heif (options) {
       }
     }
     if (is.defined(options.tune)) {
-      if (is.string(options.tune) && is.inArray(options.tune, ['auto', 'iq', 'psnr', 'ssim'])) {
-        if (this.options.heifLossless && options.tune === 'iq') {
-          this.options.heifTune = 'ssim';
-        } else {
+      if (is.string(options.tune)) {
+        if (this.options.heifCompression === 'av1') {
+          if (is.inArray(options.tune, ['auto', 'iq', 'psnr', 'ssim'])) {
+            if (this.options.heifLossless && options.tune === 'iq') {
+              this.options.heifTune = 'ssim';
+            } else {
+              this.options.heifTune = options.tune;
+            }
+          } else {
+            throw is.invalidParameterError('tune', 'one of: auto, iq, psnr, ssim', options.tune);
+          }
+        } else if (is.inArray(options.tune, ['psnr', 'ssim'])) {
           this.options.heifTune = options.tune;
+        } else {
+          throw is.invalidParameterError('tune', 'one of: psnr, ssim', options.tune);
         }
       } else {
-        throw is.invalidParameterError('tune', 'one of: auto, iq, psnr, ssim', options.tune);
+        throw is.invalidParameterError('tune', 'string', options.tune);
       }
     }
   } else {
@@ -1505,7 +1521,7 @@ function tile (options) {
     // Angle of rotation,
     if (is.defined(options.angle)) {
       if (is.integer(options.angle) && !(options.angle % 90)) {
-        this.options.tileAngle = options.angle;
+        this.options.tileAngle = options.angle % 360;
       } else {
         throw is.invalidParameterError('angle', 'positive/negative multiple of 90', options.angle);
       }

@@ -40,7 +40,7 @@ def import_workbook(api, competency_id, raw, filename):
             raise ValueError("A planilha precisa conter CNPJ/CPF e TIPO na primeira linha.")
         conn = api.db()
         conn.execute("BEGIN IMMEDIATE")
-        rows = conn.execute("""SELECT cc.*,c.cnpj,c.name FROM competency_companies cc
+        rows = conn.execute("""SELECT cc.*,c.cnpj,c.name,c.bill_complementaries FROM competency_companies cc
             JOIN companies c ON c.id=cc.company_id WHERE cc.competency_id=?""", (competency_id,)).fetchall()
         companies = {api.digits(r["cnpj"]): dict(r) for r in rows}
         report, seen = [], set()
@@ -69,6 +69,8 @@ def import_workbook(api, competency_id, raw, filename):
                     prefix = "complementary"
                 else:
                     raise ValueError("TIPO inválido: use MENSALIDADE ou COMPLEMENTARES.")
+                if prefix == "complementary" and not company["bill_complementaries"]:
+                    raise ValueError("Empresa configurada para pagar complementares no ato nao possui cobranca nesta modalidade.")
                 key = (company["company_id"], prefix)
                 if key in seen:
                     entry.update(result="DUPLICADO", reason="Cobrança repetida na mesma planilha; data anterior preservada.")
